@@ -633,12 +633,22 @@ fn run_inner_with_options(
                     }
                     Ok(())
                 };
-                exincounter.count_stream_with_progress(
+                exincounter.count_stream_with_budget(
                     bam,
                     multimap,
                     counting.cell_batch_size,
                     offset,
-                    count_bytes,
+                    requested_count_bytes,
+                    || {
+                        let baseline = crate::telemetry::process_memory_kib()
+                            .0
+                            .unwrap_or_default()
+                            .saturating_mul(1024);
+                        usize::try_from(
+                            resource_budget.snapshot(baseline).safe_batch_capacity_bytes,
+                        )
+                        .unwrap_or(usize::MAX)
+                    },
                     Some(&mut progress),
                     |layers, keys, next| {
                         checkpoint.commit_batch(source, next, &layers, &keys)?;
@@ -653,12 +663,21 @@ fn run_inner_with_options(
             }
             checkpoint_commits = commits;
         } else {
-            exincounter.count_stream(
+            exincounter.count_stream_with_budget(
                 bam,
                 multimap,
                 counting.cell_batch_size,
                 offset,
-                count_bytes,
+                requested_count_bytes,
+                || {
+                    let baseline = crate::telemetry::process_memory_kib()
+                        .0
+                        .unwrap_or_default()
+                        .saturating_mul(1024);
+                    usize::try_from(resource_budget.snapshot(baseline).safe_batch_capacity_bytes)
+                        .unwrap_or(usize::MAX)
+                },
+                None,
                 |layers, keys, next| {
                     checkpoint.commit_batch(source, next, &layers, &keys)?;
                     log::info!(

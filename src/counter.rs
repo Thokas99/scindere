@@ -82,6 +82,105 @@ pub(crate) struct CountProgress {
     pub batch_committed: bool,
 }
 
+#[cfg(feature = "bam")]
+#[derive(Clone, Copy)]
+struct BatchMemory {
+    requested_limit: usize,
+    effective_limit: usize,
+    read_bytes: usize,
+    evidence_bytes: usize,
+    dense_bytes: usize,
+    cell_key_bytes: usize,
+    checkpoint_bytes: usize,
+}
+
+#[cfg(feature = "bam")]
+impl BatchMemory {
+    fn new(requested_limit: usize, effective_limit: usize) -> Self {
+        Self {
+            requested_limit,
+            effective_limit,
+            read_bytes: 0,
+            evidence_bytes: 0,
+            dense_bytes: 0,
+            cell_key_bytes: 0,
+            checkpoint_bytes: 0,
+        }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.read_bytes
+            .saturating_add(self.evidence_bytes)
+            .saturating_add(self.dense_bytes)
+            .saturating_add(self.cell_key_bytes)
+            .saturating_add(self.checkpoint_bytes)
+    }
+
+    fn already_allocated_bytes(&self) -> usize {
+        (self.read_bytes / 2).saturating_add(self.cell_key_bytes)
+    }
+
+    fn check(&self, component: &str) -> anyhow::Result<()> {
+        let estimate = self.estimated_bytes();
+        anyhow::ensure!(
+            estimate <= self.effective_limit,
+            "count memory budget exceeded: component={component} estimated_bytes={estimate} requested_limit_bytes={} effective_limit_bytes={}; checkpoints retained; increase --count-memory-mb or reduce --cell-batch-size",
+            self.requested_limit,
+            self.effective_limit
+        );
+        Ok(())
+    }
+}
+
+#[cfg(feature = "bam")]
+fn estimated_read_bytes(read: &Read) -> usize {
+    std::mem::size_of::<Read>()
+        .saturating_add(read.bc.len())
+        .saturating_add(read.umi.len())
+        .saturating_add(read.sample.len())
+        .saturating_add(read.chrom.len())
+        .saturating_add(read.segments.capacity().saturating_mul(16))
+        .saturating_add(128)
+        .saturating_mul(2)
+}
+
+#[cfg(feature = "bam")]
+fn estimated_cell_key_bytes(capacity: usize) -> usize {
+    std::mem::size_of::<String>()
+        .saturating_add(capacity)
+        .saturating_add(32)
+}
+
+#[cfg(feature = "bam")]
+fn estimated_dense_bytes(genes: usize, cells: usize, layers: usize) -> usize {
+    genes
+        .saturating_mul(cells)
+        .saturating_mul(layers)
+        .saturating_mul(8)
+}
+
+#[cfg(feature = "bam")]
+fn estimated_checkpoint_bytes(cell_key_bytes: usize, cells: usize, layers: usize) -> usize {
+    // Sparse entries stream to gzip; account for copied keys and bounded writer buffers.
+    cell_key_bytes
+        .saturating_add(cells.saturating_mul(std::mem::size_of::<String>()))
+        .saturating_add(layers.saturating_mul(2 * std::mem::size_of::<u64>()))
+        .saturating_add(64 * 1024)
+}
+
+#[cfg(feature = "bam")]
+fn has_cell(cells: &HashSet<String>, sample: &str, barcode: &str) -> bool {
+    let sample = sample.as_bytes();
+    let barcode = barcode.as_bytes();
+    cells.iter().any(|cell| {
+        let cell = cell.as_bytes();
+        cell.len() == sample.len().saturating_add(1).saturating_add(barcode.len())
+            && cell.get(..sample.len()) == Some(sample)
+            && cell.get(sample.len()) == Some(&b'|')
+            && cell.get(sample.len() + 1..) == Some(barcode)
+    })
+}
+
 impl ExInCounter {
     /// Creates a new `ExInCounter`. Sets up UMI extension mode, barcode/UMI tag
     /// names, and report settings.
@@ -1239,8 +1338,38 @@ impl ExInCounter {
             u64,
         ) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        self.count_stream_with_budget(
+            bamfile,
+            multimap,
+            cell_batch_size,
+            start_offset,
+            max_batch_bytes,
+            || max_batch_bytes,
+            progress,
+            emit,
+        )
+    }
+
+    /// Count with a live batch limit sampled between complete raw-barcode groups.
+    #[cfg(feature = "bam")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn count_stream_with_budget(
+        &mut self,
+        bamfile: &str,
+        multimap: bool,
+        cell_batch_size: usize,
+        start_offset: u64,
+        requested_limit_bytes: usize,
+        mut budget_bytes: impl FnMut() -> usize,
+        mut progress: Option<&mut dyn FnMut(CountProgress) -> anyhow::Result<()>>,
+        mut emit: impl FnMut(
+            crate::count_checkpoint::DenseLayers,
+            Vec<String>,
+            u64,
+        ) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            cell_batch_size > 0 && max_batch_bytes > 0,
+            cell_batch_size > 0 && requested_limit_bytes > 0,
             "counting limits must be positive"
         );
         // Reuse or build feature_indexes; reset scanning positions
@@ -1303,7 +1432,7 @@ impl ExInCounter {
             .map_err(|e| anyhow::anyhow!("Cannot read BAM header {bamfile}: {e}"))?;
         let mut rec = Record::default();
 
-        let mut batch_bytes = 0usize;
+        let mut batch_memory = BatchMemory::new(requested_limit_bytes, requested_limit_bytes);
         let mut next_record_offset = 0u64;
         let mut exhausted = false;
         if start_offset != 0 {
@@ -1342,7 +1471,7 @@ impl ExInCounter {
                                         active_barcodes: cell_batch_bcs.len(),
                                         active_cells: cell_batch.len(),
                                         active_records: reads_to_count.len(),
-                                        estimated_read_bytes: batch_bytes,
+                                        estimated_read_bytes: batch_memory.read_bytes,
                                         estimated_dense_bytes: dense_bytes,
                                         elapsed_seconds: count_started.elapsed().as_secs_f64(),
                                         cursor: next_record_offset,
@@ -1474,14 +1603,68 @@ impl ExInCounter {
                 found
             };
 
-            // Determine if we should flush
+            let raw_barcode_boundary = r_opt
+                .as_ref()
+                .is_none_or(|read| !cell_batch_bcs.contains(&read.bc));
+            let mut projected_memory = batch_memory;
+            let next_read_bytes = r_opt.as_ref().map(estimated_read_bytes).unwrap_or(0);
+            if let Some(read) = &r_opt {
+                let new_cell = !has_cell(&cell_batch, &read.sample, &read.bc);
+                let new_raw_barcode = !cell_batch_bcs.contains(&read.bc);
+                if new_cell {
+                    projected_memory.cell_key_bytes = projected_memory
+                        .cell_key_bytes
+                        .saturating_add(estimated_cell_key_bytes(
+                            read.sample
+                                .len()
+                                .saturating_add(1)
+                                .saturating_add(read.bc.len()),
+                        ));
+                }
+                if new_raw_barcode {
+                    projected_memory.cell_key_bytes = projected_memory
+                        .cell_key_bytes
+                        .saturating_add(estimated_cell_key_bytes(read.bc.len()));
+                }
+                projected_memory.read_bytes =
+                    projected_memory.read_bytes.saturating_add(next_read_bytes);
+                projected_memory.dense_bytes = estimated_dense_bytes(
+                    self.geneid2ix.len(),
+                    cell_batch.len().saturating_add(usize::from(new_cell)),
+                    self.logic.layers().len(),
+                );
+                projected_memory.checkpoint_bytes = estimated_checkpoint_bytes(
+                    projected_memory.cell_key_bytes,
+                    cell_batch.len().saturating_add(usize::from(new_cell)),
+                    self.logic.layers().len(),
+                );
+            }
+
+            if raw_barcode_boundary && (!cell_batch_bcs.is_empty() || r_opt.is_some()) {
+                // Live RSS already includes the read/key buffers held by this batch.
+                let effective_limit = budget_bytes()
+                    .saturating_add(batch_memory.already_allocated_bytes())
+                    .min(requested_limit_bytes);
+                anyhow::ensure!(
+                    effective_limit > 0,
+                    "count memory budget exhausted: component=resource_budget requested_limit_bytes={requested_limit_bytes} effective_limit_bytes=0; checkpoints retained"
+                );
+                batch_memory.effective_limit = effective_limit;
+                projected_memory.effective_limit = effective_limit;
+                if !cell_batch_bcs.is_empty() {
+                    batch_memory.check("current_batch")?;
+                }
+            }
+
+            // Leave room for evidence and serialization while keeping each raw barcode whole.
             let flush = match &r_opt {
                 None => !cell_batch_bcs.is_empty(),
-                Some(r) => {
-                    !cell_batch_bcs.is_empty()
+                Some(_) => {
+                    raw_barcode_boundary
+                        && !cell_batch_bcs.is_empty()
                         && (cell_batch_bcs.len() >= cell_batch_size
-                            || batch_bytes >= max_batch_bytes / 2)
-                        && !cell_batch_bcs.contains(&r.bc)
+                            || projected_memory.estimated_bytes()
+                                >= batch_memory.effective_limit / 2)
                 }
             };
 
@@ -1490,13 +1673,15 @@ impl ExInCounter {
                 let batch_raw_barcodes = cell_batch_bcs.len();
                 let batch_cells = cell_batch.len();
                 let batch_records = reads_to_count.len();
-                let batch_read_bytes = batch_bytes;
-                let batch_dense_bytes = self
-                    .geneid2ix
-                    .len()
-                    .saturating_mul(batch_cells)
-                    .saturating_mul(self.logic.layers().len())
-                    .saturating_mul(8);
+                let mut flush_memory = batch_memory;
+                if r_opt.is_some() {
+                    flush_memory.read_bytes =
+                        flush_memory.read_bytes.saturating_add(next_read_bytes);
+                }
+                flush_memory.check("read_buffer")?;
+                let batch_read_bytes = flush_memory.read_bytes;
+                let batch_dense_bytes = batch_memory.dense_bytes;
+                let effective_limit = batch_memory.effective_limit;
                 debug!(
                     "Counting for batch {nth}, containing {} cells and {} reads",
                     cell_batch.len(),
@@ -1504,7 +1689,7 @@ impl ExInCounter {
                 );
 
                 let (mut dict_layer_columns, mut list_bcs) =
-                    self.count_cell_batch_inner(&cell_batch, &mut reads_to_count, max_batch_bytes)?;
+                    self.count_cell_batch_inner(&cell_batch, &mut reads_to_count, flush_memory)?;
 
                 if !self.filter_mode {
                     warn!("The barcode selection mode is off, no cell events will be identified by <80 counts");
@@ -1560,11 +1745,10 @@ impl ExInCounter {
                         batch_committed: true,
                     })?;
                 }
-                batch_bytes = 0;
-
                 cell_batch.clear();
                 cell_batch_bcs.clear();
-                reset_read_buffer(&mut reads_to_count, max_batch_bytes);
+                batch_memory = BatchMemory::new(requested_limit_bytes, effective_limit);
+                reset_read_buffer(&mut reads_to_count, effective_limit);
                 for fi in self.feature_indexes.values_mut() {
                     fi.reset();
                 }
@@ -1575,23 +1759,35 @@ impl ExInCounter {
 
             match r_opt {
                 Some(r) => {
-                    let bytes = std::mem::size_of::<Read>()
-                        + r.bc.len()
-                        + r.umi.len()
-                        + r.sample.len()
-                        + r.chrom.len()
-                        + r.segments.capacity() * 16
-                        + 128;
-                    batch_bytes = batch_bytes.saturating_add(bytes.saturating_mul(2));
-                    anyhow::ensure!(batch_bytes <= max_batch_bytes,
-                        "barcode group exceeds count read budget; checkpoints retained; increase --count-memory-mb or reduce --cell-batch-size");
-                    let dense_bytes = self
-                        .geneid2ix
-                        .len()
-                        .saturating_mul(cell_batch.len() + 1)
-                        .saturating_mul(self.logic.layers().len())
-                        .saturating_mul(8);
-                    anyhow::ensure!(dense_bytes <= max_batch_bytes, "composite cell batch exceeds dense scratch budget; reduce --cell-batch-size");
+                    let new_cell = !has_cell(&cell_batch, &r.sample, &r.bc);
+                    if new_cell {
+                        batch_memory.cell_key_bytes =
+                            batch_memory
+                                .cell_key_bytes
+                                .saturating_add(estimated_cell_key_bytes(
+                                    r.sample.len().saturating_add(1).saturating_add(r.bc.len()),
+                                ));
+                    }
+                    if !cell_batch_bcs.contains(&r.bc) {
+                        batch_memory.cell_key_bytes = batch_memory
+                            .cell_key_bytes
+                            .saturating_add(estimated_cell_key_bytes(r.bc.len()));
+                    }
+                    batch_memory.dense_bytes = estimated_dense_bytes(
+                        self.geneid2ix.len(),
+                        cell_batch.len().saturating_add(usize::from(new_cell)),
+                        self.logic.layers().len(),
+                    );
+                    batch_memory.checkpoint_bytes = estimated_checkpoint_bytes(
+                        batch_memory.cell_key_bytes,
+                        cell_batch.len().saturating_add(usize::from(new_cell)),
+                        self.logic.layers().len(),
+                    );
+                    batch_memory.check("cell_keys_and_dense_scratch")?;
+                    batch_memory.read_bytes = batch_memory
+                        .read_bytes
+                        .saturating_add(estimated_read_bytes(&r));
+                    batch_memory.check("read_buffer")?;
                     cell_batch_bcs.insert(r.bc.clone());
                     cell_batch.insert(format!("{}|{}", r.sample, r.bc));
                     reads_to_count.push(r);
@@ -1613,20 +1809,16 @@ impl ExInCounter {
         &mut self,
         cell_batch: &HashSet<String>,
         reads_to_count: &mut Vec<Read>,
-        max_evidence_bytes: usize,
+        memory: BatchMemory,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         if self.logic.stranded() {
             if self.logic.accept_discordant() {
-                self.count_cell_batch_stranded_discordant_inner(
-                    cell_batch,
-                    reads_to_count,
-                    max_evidence_bytes,
-                )
+                self.count_cell_batch_stranded_discordant_inner(cell_batch, reads_to_count, memory)
             } else {
-                self.count_cell_batch_stranded_inner(cell_batch, reads_to_count, max_evidence_bytes)
+                self.count_cell_batch_stranded_inner(cell_batch, reads_to_count, memory)
             }
         } else {
-            self.count_cell_batch_non_stranded_inner(cell_batch, reads_to_count, max_evidence_bytes)
+            self.count_cell_batch_non_stranded_inner(cell_batch, reads_to_count, memory)
         }
     }
 
@@ -1636,10 +1828,9 @@ impl ExInCounter {
         &mut self,
         cell_batch: &HashSet<String>,
         reads_to_count: &mut Vec<Read>,
-        max_evidence_bytes: usize,
+        mut memory: BatchMemory,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
-        let mut evidence_bytes = 0usize;
         reads_to_count.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let mut repeats_reads_count = 0usize;
         let mut no_key_count = 0usize;
@@ -1665,7 +1856,7 @@ impl ExInCounter {
                 .get_mut(&cs_key)
                 .map(|ii| ii.find_overlapping_ivls_compact(r))
                 .unwrap_or_default();
-            charge_compact_mapping(&mappings_record, &mut evidence_bytes, max_evidence_bytes)?;
+            charge_compact_mapping(&mappings_record, &mut memory)?;
             if !mappings_record.is_empty() {
                 let bcumi = format!("{}|{}${}", r.sample, r.bc, r.umi);
                 molitems
@@ -1692,7 +1883,7 @@ impl ExInCounter {
             "batch: {repeats_reads_count} repeat-masked, {no_key_count} no-key, \
                 {no_overlap_count} no-overlap, {mapped_count} mapped"
         );
-        Ok(self.finalize_batch(cell_batch, molitems))
+        self.finalize_batch(cell_batch, molitems, memory)
     }
 
     /// Python: _count_cell_batch_stranded_discordant
@@ -1701,10 +1892,9 @@ impl ExInCounter {
         &mut self,
         cell_batch: &HashSet<String>,
         reads_to_count: &mut Vec<Read>,
-        max_evidence_bytes: usize,
+        mut memory: BatchMemory,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
-        let mut evidence_bytes = 0usize;
         reads_to_count.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let mut repeats_reads_count = 0usize;
         for r in reads_to_count.iter() {
@@ -1735,7 +1925,7 @@ impl ExInCounter {
                     .map(|ii| ii.find_overlapping_ivls_compact(r))
                     .unwrap_or_default()
             };
-            charge_compact_mapping(&mappings_record, &mut evidence_bytes, max_evidence_bytes)?;
+            charge_compact_mapping(&mappings_record, &mut memory)?;
             if !mappings_record.is_empty() {
                 let bcumi = format!("{}|{}${}", r.sample, r.bc, r.umi);
                 molitems
@@ -1745,7 +1935,7 @@ impl ExInCounter {
             }
         }
         debug!("{repeats_reads_count} reads not considered because fully enclosed in repeat masked regions");
-        Ok(self.finalize_batch(cell_batch, molitems))
+        self.finalize_batch(cell_batch, molitems, memory)
     }
 
     /// Python: _count_cell_batch_non_stranded
@@ -1754,10 +1944,9 @@ impl ExInCounter {
         &mut self,
         cell_batch: &HashSet<String>,
         reads_to_count: &mut Vec<Read>,
-        max_evidence_bytes: usize,
+        mut memory: BatchMemory,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
-        let mut evidence_bytes = 0usize;
         reads_to_count.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let mut repeats_reads_count = 0usize;
         for r in reads_to_count.iter() {
@@ -1782,7 +1971,7 @@ impl ExInCounter {
                 .get_mut(&cs_key)
                 .map(|ii| ii.find_overlapping_ivls_compact(r))
                 .unwrap_or_default();
-            charge_compact_mapping(&mappings_record, &mut evidence_bytes, max_evidence_bytes)?;
+            charge_compact_mapping(&mappings_record, &mut memory)?;
             if !mappings_record.is_empty() {
                 let bcumi = format!("{}|{}${}", r.sample, r.bc, r.umi);
                 molitems
@@ -1795,7 +1984,7 @@ impl ExInCounter {
                 .get_mut(&cs_rev_key)
                 .map(|iir| iir.find_overlapping_ivls_compact(r))
                 .unwrap_or_default();
-            charge_compact_mapping(&mappings_record_r, &mut evidence_bytes, max_evidence_bytes)?;
+            charge_compact_mapping(&mappings_record_r, &mut memory)?;
             if !mappings_record_r.is_empty() {
                 let bcumi = format!("{}|{}${}", r.sample, r.bc, r.umi);
                 molitems
@@ -1805,7 +1994,7 @@ impl ExInCounter {
             }
         }
         debug!("{repeats_reads_count} reads in repeat masked regions");
-        Ok(self.finalize_batch(cell_batch, molitems))
+        self.finalize_batch(cell_batch, molitems, memory)
     }
 
     /// Shared finalization: run logic.count for each molitem, return layer columns.
@@ -1814,9 +2003,14 @@ impl ExInCounter {
         &self,
         cell_batch: &HashSet<String>,
         molitems: HashMap<String, CompactMolitem>,
-    ) -> (HashMap<String, ndarray::Array2<u32>>, Vec<String>) {
+        mut memory: BatchMemory,
+    ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let n_genes = self.geneid2ix.len();
         let n_cells = cell_batch.len();
+        memory.dense_bytes = estimated_dense_bytes(n_genes, n_cells, self.logic.layers().len());
+        memory.checkpoint_bytes =
+            estimated_checkpoint_bytes(memory.cell_key_bytes, n_cells, self.logic.layers().len());
+        memory.check("dense_scratch_checkpoint_conversion")?;
         let mut dict_layers_columns: HashMap<String, ndarray::Array2<u32>> = HashMap::new();
         for layer_name in self.logic.layers() {
             dict_layers_columns.insert(
@@ -1866,7 +2060,7 @@ impl ExInCounter {
         idx2bc.sort_by_key(|(_, i)| *i);
         let list_bcs: Vec<String> = idx2bc.into_iter().map(|(bc, _)| bc).collect();
 
-        (dict_layers_columns, list_bcs)
+        Ok((dict_layers_columns, list_bcs))
     }
 
     /// Write results to a loom-format HDF5 file.
@@ -2744,17 +2938,16 @@ mod tests {
     #[cfg(feature = "bam")]
     #[test]
     fn empty_compact_mapping_does_not_consume_evidence_budget() {
-        let mut used = 17;
-        charge_compact_mapping(&Vec::new(), &mut used, 17).unwrap();
-        assert_eq!(used, 17);
+        let mut memory = BatchMemory::new(17, 17);
+        charge_compact_mapping(&Vec::new(), &mut memory).unwrap();
+        assert_eq!(memory.evidence_bytes, 0);
     }
 }
 
 #[cfg(feature = "bam")]
 fn charge_compact_mapping(
     mapping: &Vec<CompactSegmentMatch>,
-    used: &mut usize,
-    limit: usize,
+    memory: &mut BatchMemory,
 ) -> anyhow::Result<()> {
     if mapping.is_empty() {
         return Ok(());
@@ -2769,7 +2962,8 @@ fn charge_compact_mapping(
         .saturating_mul(std::mem::size_of::<CompactSegmentMatch>())
         .saturating_add(transcript_count.saturating_mul(std::mem::size_of::<usize>()))
         .saturating_add(128);
-    *used = used.saturating_add(bytes.saturating_mul(4));
-    anyhow::ensure!(*used <= limit, "molecule evidence exceeds count budget; checkpoints retained; increase --count-memory-mb or reduce --cell-batch-size");
-    Ok(())
+    memory.evidence_bytes = memory
+        .evidence_bytes
+        .saturating_add(bytes.saturating_mul(4));
+    memory.check("molecule_evidence")
 }

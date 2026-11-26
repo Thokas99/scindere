@@ -78,6 +78,33 @@ fn high_multiplicity_fixture(dir: &Path) -> (String, String) {
     (bam, gtf)
 }
 
+fn adaptive_fixture(dir: &Path) -> (String, String) {
+    let (bam, gtf) = fixture(dir);
+    let mut sam = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n");
+    for cell in ["a", "b", "c"] {
+        for read in 0..20 {
+            sam.push_str(&format!(
+                "r{cell}{read}\t0\tchr1\t700\t255\t30M\t*\t0\t0\t*\t*\tCB:Z:{cell}\tMA:Z:u{read}\tNH:i:1\tST:Z:S1\n"
+            ));
+        }
+    }
+    write_bam(Path::new(&bam), &sam);
+    (bam, gtf)
+}
+
+fn oversized_group_fixture(dir: &Path) -> (String, String) {
+    let (bam, gtf) = fixture(dir);
+    let mut sam = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n");
+    sam.push_str("ra\t0\tchr1\t700\t255\t30M\t*\t0\t0\t*\t*\tCB:Z:a\tMA:Z:u\tNH:i:1\tST:Z:S1\n");
+    for read in 0..1_000 {
+        sam.push_str(&format!(
+            "rb{read}\t0\tchr1\t700\t255\t30M\t*\t0\t0\t*\t*\tCB:Z:b\tMA:Z:u{read}\tNH:i:1\tST:Z:S1\n"
+        ));
+    }
+    write_bam(Path::new(&bam), &sam);
+    (bam, gtf)
+}
+
 fn reverse_strand_fixture(dir: &Path) -> (String, String, String) {
     let gtf = dir.join("reverse.gtf");
     std::fs::write(
@@ -302,6 +329,94 @@ fn streaming_matches_collecting_and_resumes_without_losing_lookahead() {
 }
 
 #[test]
+fn adaptive_budget_shrinks_between_raw_barcodes_without_changing_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bam, gtf) = adaptive_fixture(dir.path());
+    let mut baseline = counter(&gtf, &bam, "Default");
+    let (layers, keys) = baseline.count(&bam, false, 100).unwrap();
+    let mut expected = HashMap::new();
+    for (layer, arrays) in layers {
+        for (col, key) in keys.iter().enumerate() {
+            expected.insert((layer.clone(), key.clone()), arrays[0].column(col).to_vec());
+        }
+    }
+
+    let mut adaptive = counter(&gtf, &bam, "Default");
+    let mut budget_calls = 0;
+    let mut batches = Vec::new();
+    let mut observed = HashMap::new();
+    adaptive
+        .count_stream_with_budget(
+            &bam,
+            false,
+            100,
+            0,
+            64 * 1024 * 1024,
+            || {
+                budget_calls += 1;
+                if budget_calls == 1 {
+                    64 * 1024 * 1024
+                } else {
+                    128 * 1024
+                }
+            },
+            None,
+            |batch, keys, _| {
+                batches.push(keys.clone());
+                for (layer, array) in batch {
+                    for (col, key) in keys.iter().enumerate() {
+                        observed.insert((layer.clone(), key.clone()), array.column(col).to_vec());
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    assert!(budget_calls >= 3);
+    assert!(batches.len() > 1, "reduced budget should flush earlier");
+    assert!(batches.iter().all(|batch| batch.len() == 1));
+    assert_eq!(observed, expected);
+}
+
+#[test]
+fn oversized_raw_barcode_fails_without_emitting_a_partial_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bam, gtf) = oversized_group_fixture(dir.path());
+    let mut c = counter(&gtf, &bam, "Default");
+    let mut budget_calls = 0;
+    let mut emitted = Vec::new();
+    let error = c
+        .count_stream_with_budget(
+            &bam,
+            false,
+            100,
+            0,
+            1024 * 1024,
+            || {
+                budget_calls += 1;
+                if budget_calls == 1 {
+                    64 * 1024 * 1024
+                } else {
+                    128 * 1024
+                }
+            },
+            None,
+            |_, keys, _| {
+                emitted.extend(keys);
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("component=read_buffer"), "{error}");
+    assert!(error.contains("requested_limit_bytes=1048576"), "{error}");
+    assert!(error.contains("effective_limit_bytes="), "{error}");
+    assert_eq!(emitted, ["|a"]);
+}
+
+#[test]
 fn high_multiplicity_umi_matches_collecting_and_streaming_counts() {
     let dir = tempfile::tempdir().unwrap();
     let (bam, gtf) = high_multiplicity_fixture(dir.path());
@@ -369,7 +484,11 @@ fn count_limits_fail_explicitly_instead_of_splitting_molecules() {
         emitted = true;
         Ok(())
     });
-    assert!(result.unwrap_err().to_string().contains("budget"));
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("budget"));
+    assert!(error.contains("component="));
+    assert!(error.contains("requested_limit_bytes=1"));
+    assert!(error.contains("effective_limit_bytes=1"));
     assert!(!emitted);
 }
 
@@ -520,22 +639,26 @@ fn fresh_counter_resumes_second_bam_with_interleaved_samples() {
     .unwrap();
     let root = dir.path().join("counts");
     let mut checkpoint = Checkpoint::create(&root, metadata.clone()).unwrap();
-    c.count_stream(
+    c.count_stream_with_budget(
         interleaved.to_str().unwrap(),
         false,
         1,
         0,
         1_048_576,
+        || 1_048_576,
+        None,
         |layers, keys, next| checkpoint.commit_batch(0, next, &layers, &keys),
     )
     .unwrap();
     checkpoint.finish_source(0).unwrap();
-    let result = c.count_stream(
+    let result = c.count_stream_with_budget(
         interleaved.to_str().unwrap(),
         false,
         1,
         0,
         1_048_576,
+        || 1_048_576,
+        None,
         |layers, keys, next| {
             checkpoint.commit_batch(1, next, &layers, &keys)?;
             anyhow::bail!("simulated crash in second source")
@@ -548,12 +671,14 @@ fn fresh_counter_resumes_second_bam_with_interleaved_samples() {
     let mut c = counter(&gtf, interleaved.to_str().unwrap(), "Default");
     c.sample_tag = Some("ST".into());
     let mut checkpoint = Checkpoint::resume(&root, &metadata).unwrap();
-    c.count_stream(
+    c.count_stream_with_budget(
         interleaved.to_str().unwrap(),
         false,
         1,
         checkpoint.manifest.sources[1].offset,
         1_048_576,
+        || 1_048_576,
+        None,
         |layers, keys, next| checkpoint.commit_batch(1, next, &layers, &keys),
     )
     .unwrap();
