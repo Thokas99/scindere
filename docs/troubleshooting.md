@@ -6,7 +6,7 @@ Install the HDF5 development package and pkg-config on the build host. The execu
 
 ## A count batch exceeds its budget
 
-The command keeps complete barcode groups together. Reduce `--cell-batch-size` if several groups are being counted in each batch. If one barcode group alone exceeds the limit, increase `--count-memory-mb`; Scindere does not split that group.
+The command keeps complete barcode groups together and may flush before `--cell-batch-size` when available memory drops. Reduce `--cell-batch-size` if several groups fit individually but not together. If one raw-barcode group alone exceeds the effective count capacity, Scindere stops and retains committed checkpoints; raise `--count-memory-mb` if it is the limiting ceiling or request a larger Slurm/container allocation if shared capacity is the limit. Scindere does not split that group.
 
 ## Resume rejects a checkpoint
 

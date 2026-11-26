@@ -14,6 +14,7 @@ use rand::Rng;
 use crate::constants::BAM_COMPRESSION;
 use crate::counter::ExInCounter;
 use crate::logic::logic_from_name;
+use crate::resource_budget::ResourceBudget;
 use crate::telemetry::Telemetry;
 
 #[derive(Args)]
@@ -24,10 +25,10 @@ pub struct CountingOptions {
     /// Resume counting from this checkpoint (inputs and settings must match)
     #[arg(long)]
     pub resume_from: Option<std::path::PathBuf>,
-    /// Maximum raw barcodes per count batch; groups are never split
+    /// Maximum raw barcodes per count batch; memory may flush earlier, groups stay intact
     #[arg(long, default_value_t = 100)]
     pub cell_batch_size: usize,
-    /// MiB budget per count read/evidence/scratch component (not total job RSS)
+    /// MiB ceiling for estimated count components (not total job RSS)
     #[arg(long, default_value_t = 512)]
     pub count_memory_mb: usize,
     /// Append structured phase and progress events to this JSONL file
@@ -308,10 +309,11 @@ fn run_inner_with_options(
         counting.cell_batch_size > 0 && counting.count_memory_mb > 0,
         "counting limits must be positive"
     );
-    let count_bytes = counting
+    let requested_count_bytes = counting
         .count_memory_mb
         .checked_mul(1024 * 1024)
         .context("count budget overflow")?;
+    let resource_budget = ResourceBudget::discover();
     let previous = counting
         .resume_from
         .as_ref()
@@ -423,12 +425,8 @@ fn run_inner_with_options(
         loom_numeric_dtype.to_string(),
     )?;
 
-    // ── Memory / thread heuristic ─────────────────────────────────────────────
-    let mb_available = read_mem_available_mb();
+    // ── Shared memory / thread limits ─────────────────────────────────────────
     let threads_to_use = samtools_threads.max(1).min(num_cpus());
-    let mb_to_use = (samtools_memory as u64)
-        .min((mb_available / 2).max(1))
-        .max(1) as usize;
 
     // ── Peek BAM for tag names ────────────────────────────────────────────────
     // When both tags are supplied explicitly, skip the 1000-read peek entirely.
@@ -480,6 +478,26 @@ fn run_inner_with_options(
 
     // Sort sequentially before annotation allocation; persistent Rust spills survive errors.
     if tagname != "NOTAG" {
+        let sort_baseline = crate::telemetry::process_memory_kib()
+            .0
+            .unwrap_or_default()
+            .saturating_mul(1024);
+        let sort_snapshot = resource_budget.snapshot(sort_baseline);
+        let requested_sort_mb = samtools_memory.max(1);
+        let mb_to_use = resource_budget
+            .sort_limit_mb(requested_sort_mb)
+            .min(sort_snapshot.limit_mb(requested_sort_mb));
+        anyhow::ensure!(
+            mb_to_use > 0,
+            "shared memory budget leaves no capacity for BAM sorting"
+        );
+        telemetry_best_effort(telemetry, |telemetry| {
+            telemetry.resource_budget(
+                "bam_sort",
+                &sort_snapshot,
+                (mb_to_use as u64).saturating_mul(1024 * 1024),
+            )
+        });
         for (source, (input, output)) in bamfile.iter().zip(&bamfile_cellsorted).enumerate() {
             crate::bam_sort::prepare_sorted_bam_with_progress(
                 Path::new(input),
@@ -574,12 +592,34 @@ fn run_inner_with_options(
         .or_else(|| counting.checkpoint_dir.clone())
         .unwrap_or_else(|| Path::new(&outputfolder).join(format!("{sampleid}.counts")));
     let mut checkpoint = if counting.resume_from.is_some() {
-        Checkpoint::resume(&root, &metadata)?
+        Checkpoint::resume_with_budget(&root, &metadata, || {
+            resource_budget
+                .current_safe_capacity_bytes()
+                .min(requested_count_bytes)
+        })?
     } else {
         Checkpoint::create(&root, metadata)?
     };
     log::info!("Persistent counting checkpoint: {}", root.display());
     let mut checkpoint_commits = checkpoint.manifest.batches.len() as u64;
+    let count_baseline = crate::telemetry::process_memory_kib()
+        .0
+        .unwrap_or_default()
+        .saturating_mul(1024);
+    let count_snapshot = resource_budget.snapshot(count_baseline);
+    let count_bytes = requested_count_bytes
+        .min(usize::try_from(count_snapshot.safe_batch_capacity_bytes).unwrap_or(usize::MAX));
+    anyhow::ensure!(
+        count_bytes > 0,
+        "shared memory budget leaves no capacity for counting"
+    );
+    telemetry_best_effort(telemetry, |telemetry| {
+        telemetry.resource_budget(
+            "counting",
+            &count_snapshot,
+            u64::try_from(count_bytes).unwrap_or(u64::MAX),
+        )
+    });
     for (source, bam) in bamfile_cellsorted.iter().enumerate() {
         if checkpoint.manifest.sources[source].complete {
             continue;
@@ -597,12 +637,13 @@ fn run_inner_with_options(
                     }
                     Ok(())
                 };
-                exincounter.count_stream_with_progress(
+                exincounter.count_stream_with_budget(
                     bam,
                     multimap,
                     counting.cell_batch_size,
                     offset,
-                    count_bytes,
+                    requested_count_bytes,
+                    || resource_budget.current_safe_capacity_bytes(),
                     Some(&mut progress),
                     |layers, keys, next| {
                         checkpoint.commit_batch(source, next, &layers, &keys)?;
@@ -617,12 +658,14 @@ fn run_inner_with_options(
             }
             checkpoint_commits = commits;
         } else {
-            exincounter.count_stream(
+            exincounter.count_stream_with_budget(
                 bam,
                 multimap,
                 counting.cell_batch_size,
                 offset,
-                count_bytes,
+                requested_count_bytes,
+                || resource_budget.current_safe_capacity_bytes(),
+                None,
                 |layers, keys, next| {
                     checkpoint.commit_batch(source, next, &layers, &keys)?;
                     log::info!(
@@ -642,11 +685,24 @@ fn run_inner_with_options(
     telemetry_phase(telemetry, "counting", &mut phase_started)?;
     // Annotation and barcode buffers are not needed by checkpoint-backed export.
     drop(exincounter);
-    crate::commands::write_output::export(
+    let output_baseline = crate::telemetry::process_memory_kib()
+        .0
+        .unwrap_or_default()
+        .saturating_mul(1024);
+    let output_snapshot = resource_budget.snapshot(output_baseline);
+    telemetry_best_effort(telemetry, |telemetry| {
+        telemetry.resource_budget(
+            "output",
+            &output_snapshot,
+            output_snapshot.safe_batch_capacity_bytes,
+        )
+    });
+    crate::commands::write_output::export_with_budget(
         &checkpoint,
         Path::new(&outputfolder),
         &sampleid,
         output_format,
+        || resource_budget.current_safe_capacity_bytes(),
     )?;
     telemetry_phase(telemetry, "output", &mut phase_started)?;
 
@@ -712,59 +768,6 @@ fn run_inner_with_options(
     _telemetry: &mut Option<Telemetry>,
 ) -> anyhow::Result<()> {
     anyhow::bail!("BAM support required. Recompile with: cargo build --features bam")
-}
-
-/// Read the `MemAvailable` field from `/proc/meminfo` and return it in MB.
-///
-/// Falls back to 32 000 MB (≈ 32 GB) when `/proc/meminfo` is unavailable
-/// (non-Linux systems) or the field cannot be parsed.
-#[cfg(feature = "bam")]
-fn read_mem_available_mb() -> u64 {
-    let host = fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|line| line.starts_with("MemAvailable:"))?
-                .split_whitespace()
-                .nth(1)?
-                .parse::<u64>()
-                .ok()
-        })
-        .map(|kb| kb / 1024)
-        .unwrap_or(32_000);
-    let env_number = |name| std::env::var(name).ok().and_then(|s| s.parse::<u64>().ok());
-    let slurm = env_number("SLURM_MEM_PER_NODE").or_else(|| {
-        env_number("SLURM_MEM_PER_CPU")?.checked_mul(
-            env_number("SLURM_CPUS_PER_TASK").or_else(|| env_number("SLURM_CPUS_ON_NODE"))?,
-        )
-    });
-    let mut available = host.min(slurm.unwrap_or(host));
-    if let Ok(groups) = fs::read_to_string("/proc/self/cgroup") {
-        if let Some(relative) = groups.lines().find_map(|line| line.strip_prefix("0::")) {
-            let mount = Path::new("/sys/fs/cgroup");
-            let mut current = mount.join(relative.trim_start_matches('/'));
-            loop {
-                let read_number = |name| {
-                    fs::read_to_string(current.join(name))
-                        .ok()?
-                        .trim()
-                        .parse::<u64>()
-                        .ok()
-                };
-                if let Some(used) = read_number("memory.current") {
-                    for name in ["memory.max", "memory.high"] {
-                        if let Some(limit) = read_number(name) {
-                            available = available.min(limit.saturating_sub(used) / (1024 * 1024));
-                        }
-                    }
-                }
-                if current == mount || !current.pop() {
-                    break;
-                }
-            }
-        }
-    }
-    available
 }
 
 #[cfg(feature = "bam")]
@@ -866,16 +869,6 @@ mod tests {
     #[test]
     fn id_generator_zero_length() {
         assert_eq!(id_generator(0), "");
-    }
-
-    // ── read_mem_available_mb ─────────────────────────────────────────────────
-
-    #[test]
-    #[cfg(feature = "bam")]
-    fn read_mem_available_mb_returns_nonzero_on_linux() {
-        // /proc/meminfo exists on Linux; fallback is 32000 which is also valid
-        let mb = read_mem_available_mb();
-        assert!(mb > 0, "expected positive MB value, got {mb}");
     }
 
     // ── num_cpus ──────────────────────────────────────────────────────────────

@@ -46,6 +46,26 @@ impl Telemetry {
     }
 
     #[cfg(feature = "bam")]
+    pub(crate) fn resource_budget(
+        &mut self,
+        phase: &str,
+        snapshot: &crate::resource_budget::ResourceSnapshot,
+        effective_budget_bytes: u64,
+    ) -> Result<()> {
+        self.write_event(json!({
+            "event": "resource_budget",
+            "phase": phase,
+            "source": snapshot.source,
+            "allocation_ceiling_bytes": snapshot.allocation_ceiling_bytes,
+            "reserve_bytes": snapshot.reserve_bytes,
+            "phase_baseline_rss_bytes": snapshot.phase_baseline_rss_bytes,
+            "current_usage_bytes": snapshot.current_usage_bytes,
+            "safe_capacity_bytes": snapshot.safe_batch_capacity_bytes,
+            "effective_budget_bytes": effective_budget_bytes,
+        }))
+    }
+
+    #[cfg(feature = "bam")]
     pub(crate) fn count_progress(
         &mut self,
         source: usize,
@@ -235,5 +255,42 @@ mod tests {
             assert!(event["rss_kib"].is_number() || event["rss_kib"].is_null());
             assert!(event["peak_rss_kib"].is_number() || event["peak_rss_kib"].is_null());
         }
+    }
+
+    #[test]
+    fn resource_budget_event_adds_the_effective_ceiling_and_keeps_rss_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telemetry.jsonl");
+        let mut telemetry = Telemetry::open(&path).unwrap();
+        let snapshot = crate::resource_budget::ResourceSnapshot {
+            source: "cgroup_v2_memory_high",
+            allocation_ceiling_bytes: 1024,
+            reserve_bytes: 154,
+            phase_baseline_rss_bytes: 200,
+            current_usage_bytes: 250,
+            safe_batch_capacity_bytes: 620,
+        };
+        telemetry
+            .resource_budget("bam_sort", &snapshot, 512)
+            .unwrap();
+        drop(telemetry);
+
+        let event: Value = serde_json::from_str(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(event["event"], "resource_budget");
+        assert_eq!(event["phase"], "bam_sort");
+        assert_eq!(event["source"], "cgroup_v2_memory_high");
+        assert_eq!(event["allocation_ceiling_bytes"], 1024);
+        assert_eq!(event["reserve_bytes"], 154);
+        assert_eq!(event["phase_baseline_rss_bytes"], 200);
+        assert_eq!(event["effective_budget_bytes"], 512);
+        assert!(event["rss_kib"].is_number() || event["rss_kib"].is_null());
+        assert!(event["peak_rss_kib"].is_number() || event["peak_rss_kib"].is_null());
     }
 }

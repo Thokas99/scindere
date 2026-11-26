@@ -3,25 +3,26 @@
 ## Counting path
 
 1. Read BAM alignments and the matching GTF; apply barcode and UMI settings.
-2. Keep complete raw-barcode groups together in bounded count batches.
+2. Keep complete raw-barcode groups together; flush batches at the configured maximum or earlier when the shared capacity estimate shrinks.
 3. Classify molecule evidence into the requested layers using dense per-batch scratch arrays.
-4. Convert each batch to sparse rows, commit a resumable checkpoint shard, then stream checkpoint data to H5AD or Loom.
+4. Keep sparse checkpoint shards as durable storage, then decode one shard at a time and stream H5AD CSR rows or Loom matrix tiles.
 
 The internal counter stores each molecule's evidence in a flat vector. It materializes the public `Molitem` representation for one molecule at classification, leaving the public `Logic::count` interface unchanged. The public `count()` API still collects all returned batches; `count_stream()` emits one batch at a time.
 
 ## Memory boundaries
 
 - `--cell-batch-size` caps raw barcodes per batch. A barcode group is never split.
-- `--count-memory-mb` estimates read, molecule-evidence and dense-scratch memory for counting. It is not a process-wide RSS limit; annotation, sorting, output buffers and runtime overhead add memory.
-- Sparse checkpoint shards are durable count storage. Dense arrays remain the scratch representation during classification.
-- Sorting uses separate thread and memory settings and consults host, cgroup and Slurm limits.
+- `--count-memory-mb` caps an estimate for counting reads, molecule evidence, dense scratch, cell keys and checkpoint-conversion overlap. It is not a process-wide RSS limit or an output cap.
+- Dense arrays are bounded per-batch scratch during classification. Sparse checkpoint shards stay on disk; output decodes one shard at a time and chooses H5AD conversion chunks and Loom tiles from available capacity.
+- Resource snapshots use Slurm memory requests, cgroup v2 limits or host `MemAvailable`, hold a 15% reserve, and adjust sorting, counting and output. Counting refreshes capacity between complete raw-barcode groups.
+- Annotation loading and runtime overhead are outside the component estimate. The 512 MiB fallback applies only when no usable resource source is available.
 
 A group that exceeds the count estimate fails explicitly; previously committed checkpoints remain available. See [configuration](../configuration.md), [output and checkpoint recovery](../output.md#checkpoint-format-and-compatibility) and [benchmarks](../benchmarks/index.md) for the current measurement scope.
 
 ## Current execution limits
 
-Barcode counting is sequential; Scindere does not currently schedule barcode
-groups across parallel workers. The count-memory setting covers counting
-components only, while sorting and output have separate resource use. The
-implementation does not provide one process-wide memory cap or adaptive global
-budget.
+Barcode counting remains sequential; Scindere does not schedule barcode groups
+across parallel workers. Resource snapshots coordinate sorter, counter and
+checkpoint-export work, but do not impose a process-wide RSS limit or bound
+annotation loading. Constrained cgroup and representative-BAM measurements
+remain open validation gates.

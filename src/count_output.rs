@@ -21,13 +21,27 @@ fn strings(group: &Group, name: &str, values: &[String], encoded: bool) -> Resul
         .iter()
         .map(|s| VarLenUnicode::from_str(s))
         .collect::<std::result::Result<_, _>>()?;
+    let ds = string_dataset(group, name, data.len(), encoded)?;
+    ds.write_raw(&data)?;
+    Ok(())
+}
+fn string_dataset(group: &Group, name: &str, len: usize, encoded: bool) -> Result<Dataset> {
     let ds = group
         .new_dataset::<VarLenUnicode>()
-        .shape(data.len())
+        .shape(len)
         .create(name)?;
-    ds.write_raw(&data)?;
     if encoded {
         encoding(&ds, "string-array", "0.2.0")?;
+    }
+    Ok(ds)
+}
+fn write_strings(dataset: &Dataset, values: &[String], offset: usize) -> Result<()> {
+    let data: Vec<_> = values
+        .iter()
+        .map(|s| VarLenUnicode::from_str(s))
+        .collect::<std::result::Result<_, _>>()?;
+    if !data.is_empty() {
+        dataset.write_slice(&data, offset..offset + data.len())?;
     }
     Ok(())
 }
@@ -56,13 +70,12 @@ fn dataframe(group: &Group, index: &str, columns: &[&str]) -> Result<()> {
 fn metadata(
     file: &hdf5::File,
     checkpoint: &Checkpoint,
-    ids: &[String],
-    samples: &[String],
+    cells: usize,
+    has_samples: bool,
     anndata: bool,
-) -> Result<()> {
+) -> Result<(Dataset, Option<Dataset>)> {
     let genes = &checkpoint.manifest.metadata.genes;
     let obs = file.create_group(if anndata { "obs" } else { "col_attrs" })?;
-    let has_samples = samples.iter().any(|s| !s.is_empty());
     if anndata {
         dataframe(
             &obs,
@@ -70,15 +83,15 @@ fn metadata(
             if has_samples { &["SampleID"] } else { &[] },
         )?;
     }
-    strings(
+    let ids = string_dataset(
         &obs,
         if anndata { "_index" } else { "CellID" },
-        ids,
+        cells,
         anndata,
     )?;
-    if has_samples {
-        strings(&obs, "SampleID", samples, anndata)?;
-    }
+    let samples = has_samples
+        .then(|| string_dataset(&obs, "SampleID", cells, anndata))
+        .transpose()?;
     let var = file.create_group(if anndata { "var" } else { "row_attrs" })?;
     if anndata {
         dataframe(
@@ -125,7 +138,7 @@ fn metadata(
         let attrs = file.create_group("attrs")?;
         strings(&attrs, "LOOM_SPEC_VERSION", &["3.0.0".into()], false)?;
     }
-    Ok(())
+    Ok((ids, samples))
 }
 fn total_row(batch: &SparseBatch, cell: usize) -> Result<BTreeMap<u32, u64>> {
     let mut row = BTreeMap::<u32, u64>::new();
@@ -138,6 +151,126 @@ fn total_row(batch: &SparseBatch, cell: usize) -> Result<BTreeMap<u32, u64>> {
         }
     }
     Ok(row)
+}
+
+fn output_limit(budget_bytes: &mut impl FnMut() -> usize) -> Result<usize> {
+    let limit = budget_bytes();
+    ensure!(
+        limit > 0,
+        "output memory budget exhausted: component=resource_budget effective_limit_bytes=0; checkpoints retained"
+    );
+    Ok(limit)
+}
+
+fn check_output_usage(estimated: usize, limit: usize, component: &str) -> Result<()> {
+    ensure!(
+        estimated <= limit,
+        "output memory budget exceeded: component={component} estimated_bytes={estimated} effective_limit_bytes={limit}; checkpoints retained; rerun with smaller --cell-batch-size or a larger memory allocation"
+    );
+    Ok(())
+}
+
+fn estimated_gene_metadata_bytes(checkpoint: &Checkpoint) -> usize {
+    let genes = &checkpoint.manifest.metadata.genes;
+    genes
+        .iter()
+        .map(|gene| {
+            gene.id
+                .len()
+                .saturating_add(gene.name.len())
+                .saturating_add(gene.chrom.len())
+                .saturating_add(gene.strand.len())
+                .saturating_add(4 * std::mem::size_of::<String>())
+                .saturating_add(64)
+        })
+        .fold(0usize, usize::saturating_add)
+        .saturating_mul(2)
+}
+
+fn estimated_cell_metadata_bytes(checkpoint: &Checkpoint, batch: &SparseBatch) -> usize {
+    let meta = &checkpoint.manifest.metadata;
+    batch
+        .keys
+        .iter()
+        .map(|key| {
+            let (sample, barcode) = key.split_once('|').unwrap_or(("", key));
+            let id_len = meta
+                .sample
+                .len()
+                .saturating_add(meta.gem.len())
+                .saturating_add(barcode.len())
+                .saturating_add(if sample.is_empty() {
+                    1
+                } else {
+                    sample.len().saturating_add(2)
+                });
+            id_len
+                .saturating_add(sample.len())
+                .saturating_mul(3)
+                .saturating_add(2 * std::mem::size_of::<String>())
+                .saturating_add(std::mem::size_of::<VarLenUnicode>())
+        })
+        .fold(0usize, usize::saturating_add)
+        .saturating_add(128)
+}
+
+fn write_cell_metadata(
+    checkpoint: &Checkpoint,
+    batch: &SparseBatch,
+    ids: &Dataset,
+    samples: Option<&Dataset>,
+    cell_offset: usize,
+) -> Result<()> {
+    let mut cell_ids = Vec::with_capacity(batch.keys.len());
+    let mut sample_ids = samples.map(|_| Vec::with_capacity(batch.keys.len()));
+    for key in &batch.keys {
+        let (id, sample) = checkpoint.manifest.metadata.cell_id(key);
+        cell_ids.push(id);
+        if let Some(sample_ids) = &mut sample_ids {
+            sample_ids.push(sample);
+        }
+    }
+    write_strings(ids, &cell_ids, cell_offset)?;
+    if let (Some(dataset), Some(sample_ids)) = (samples, sample_ids) {
+        write_strings(dataset, &sample_ids, cell_offset)?;
+    }
+    Ok(())
+}
+
+fn estimated_h5ad_cell_bytes(batch: &SparseBatch, cell: usize) -> usize {
+    let nnz = batch
+        .layers
+        .iter()
+        .map(|layer| layer[cell].len())
+        .fold(0usize, usize::saturating_add);
+    nnz.saturating_mul(128).saturating_add(64)
+}
+
+fn h5ad_tile_end(batch: &SparseBatch, start: usize, available: usize) -> Result<usize> {
+    let mut end = start;
+    let mut used = 0usize;
+    while end < batch.keys.len() {
+        let next = estimated_h5ad_cell_bytes(batch, end);
+        if end == start {
+            check_output_usage(next, available, "h5ad_sparse_tile")?;
+        } else if next > available.saturating_sub(used) {
+            break;
+        }
+        used = used.saturating_add(next);
+        end += 1;
+    }
+    Ok(end)
+}
+
+fn loom_tile_shape(genes: usize, cells: usize, available: usize) -> Result<(usize, usize)> {
+    if genes == 0 || cells == 0 {
+        return Ok((0, 0));
+    }
+    let max_elements = available / 12;
+    check_output_usage(1, max_elements, "loom_matrix_tile")?;
+    let gene_tile = genes.min(256).min(max_elements).max(1);
+    let cell_tile = cells.min((max_elements / gene_tile).max(1));
+    Ok((gene_tile, cell_tile))
 }
 
 struct CsrTarget {
@@ -230,24 +363,37 @@ fn atomic_output(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result
     Ok(())
 }
 pub fn write_h5ad(checkpoint: &Checkpoint, path: &Path) -> Result<()> {
+    write_h5ad_with_budget(checkpoint, path, || usize::MAX)
+}
+
+pub(crate) fn write_h5ad_with_budget(
+    checkpoint: &Checkpoint,
+    path: &Path,
+    mut budget_bytes: impl FnMut() -> usize,
+) -> Result<()> {
     ensure!(
         checkpoint.manifest.complete(),
         "counting is incomplete; resume counting before export"
     );
     let cells = checkpoint.manifest.rows()?;
     let meta = &checkpoint.manifest.metadata;
-    let mut ids = Vec::with_capacity(cells);
-    let mut samples = Vec::with_capacity(cells);
+    let mut has_samples = false;
     let mut x_nnz = 0u64;
     let mut layer_nnz = vec![0u64; meta.layers.len()];
     for i in 0..checkpoint.manifest.batches.len() {
-        let batch = checkpoint.read_batch(i)?;
+        let limit = output_limit(&mut budget_bytes)?;
+        let batch = checkpoint.read_batch_with_limit(i, limit)?;
+        let batch_bytes = batch.estimated_memory_bytes();
+        check_output_usage(batch_bytes, limit, "checkpoint_sparse_batch")?;
         for key in &batch.keys {
-            let (id, sample) = meta.cell_id(key);
-            ids.push(id);
-            samples.push(sample);
+            has_samples |= !key.split_once('|').unwrap_or(("", key)).0.is_empty();
         }
         for cell in 0..batch.keys.len() {
+            check_output_usage(
+                batch_bytes.saturating_add(estimated_h5ad_cell_bytes(&batch, cell)),
+                limit,
+                "h5ad_sparse_tile",
+            )?;
             x_nnz = x_nnz
                 .checked_add(total_row(&batch, cell)?.len() as u64)
                 .context("X size overflow")?;
@@ -258,10 +404,16 @@ pub fn write_h5ad(checkpoint: &Checkpoint, path: &Path) -> Result<()> {
                 .context("layer size overflow")?;
         }
     }
+    let metadata_limit = output_limit(&mut budget_bytes)?;
+    check_output_usage(
+        estimated_gene_metadata_bytes(checkpoint),
+        metadata_limit,
+        "gene_metadata",
+    )?;
     atomic_output(path, |partial| {
         let file = hdf5::File::create_excl(partial)?;
         encoding(&file, "anndata", "0.1.0")?;
-        metadata(&file, checkpoint, &ids, &samples, true)?;
+        let (ids, samples) = metadata(&file, checkpoint, cells, has_samples, true)?;
         let mut x =
             CsrTarget::create::<f32>(&file.create_group("X")?, cells, meta.genes.len(), x_nnz)?;
         let group = file.create_group("layers")?;
@@ -278,18 +430,32 @@ pub fn write_h5ad(checkpoint: &Checkpoint, path: &Path) -> Result<()> {
         }
         let mut cell_offset = 0;
         for i in 0..checkpoint.manifest.batches.len() {
-            let batch = checkpoint.read_batch(i)?;
-            let totals: Vec<Vec<_>> = (0..batch.keys.len())
-                .map(|cell| {
-                    Ok(total_row(&batch, cell)?
-                        .into_iter()
-                        .map(|(gene, count)| (gene, count as f32))
-                        .collect())
-                })
-                .collect::<Result<_>>()?;
-            x.write(&totals, cell_offset)?;
-            for (layer, target) in batch.layers.iter().zip(&mut targets) {
-                target.write(layer, cell_offset)?;
+            let limit = output_limit(&mut budget_bytes)?;
+            let batch = checkpoint.read_batch_with_limit(i, limit)?;
+            let batch_bytes = batch.estimated_memory_bytes();
+            check_output_usage(
+                batch_bytes.saturating_add(estimated_cell_metadata_bytes(checkpoint, &batch)),
+                limit,
+                "cell_metadata",
+            )?;
+            write_cell_metadata(checkpoint, &batch, &ids, samples.as_ref(), cell_offset)?;
+            let available = limit.saturating_sub(batch_bytes);
+            let mut start = 0;
+            while start < batch.keys.len() {
+                let end = h5ad_tile_end(&batch, start, available)?;
+                let totals: Vec<Vec<_>> = (start..end)
+                    .map(|cell| {
+                        Ok(total_row(&batch, cell)?
+                            .into_iter()
+                            .map(|(gene, count)| (gene, count as f32))
+                            .collect())
+                    })
+                    .collect::<Result<_>>()?;
+                x.write(&totals, cell_offset + start)?;
+                for (layer, target) in batch.layers.iter().zip(&mut targets) {
+                    target.write(&layer[start..end], cell_offset + start)?;
+                }
+                start = end;
             }
             cell_offset += batch.keys.len();
         }
@@ -309,6 +475,14 @@ pub fn write_h5ad(checkpoint: &Checkpoint, path: &Path) -> Result<()> {
     })
 }
 pub fn write_loom(checkpoint: &Checkpoint, path: &Path) -> Result<()> {
+    write_loom_with_budget(checkpoint, path, || usize::MAX)
+}
+
+pub(crate) fn write_loom_with_budget(
+    checkpoint: &Checkpoint,
+    path: &Path,
+    mut budget_bytes: impl FnMut() -> usize,
+) -> Result<()> {
     ensure!(
         checkpoint.manifest.complete(),
         "counting is incomplete; resume counting before export"
@@ -316,18 +490,28 @@ pub fn write_loom(checkpoint: &Checkpoint, path: &Path) -> Result<()> {
     let cells = checkpoint.manifest.rows()?;
     let meta = &checkpoint.manifest.metadata;
     let genes = meta.genes.len();
-    let mut ids = vec![];
-    let mut samples = vec![];
+    let mut has_samples = false;
     for i in 0..checkpoint.manifest.batches.len() {
-        for key in checkpoint.read_batch(i)?.keys {
-            let (id, sample) = meta.cell_id(&key);
-            ids.push(id);
-            samples.push(sample);
+        let limit = output_limit(&mut budget_bytes)?;
+        let batch = checkpoint.read_batch_with_limit(i, limit)?;
+        check_output_usage(
+            batch.estimated_memory_bytes(),
+            limit,
+            "checkpoint_sparse_batch",
+        )?;
+        for key in &batch.keys {
+            has_samples |= !key.split_once('|').unwrap_or(("", key)).0.is_empty();
         }
     }
+    let metadata_limit = output_limit(&mut budget_bytes)?;
+    check_output_usage(
+        estimated_gene_metadata_bytes(checkpoint),
+        metadata_limit,
+        "gene_metadata",
+    )?;
     atomic_output(path, |partial| {
         let file = hdf5::File::create_excl(partial)?;
-        metadata(&file, checkpoint, &ids, &samples, false)?;
+        let (ids, samples) = metadata(&file, checkpoint, cells, has_samples, false)?;
         let total_dataset = matrix::<f32>(&file, "matrix", genes, cells)?;
         let group = file.create_group("layers")?;
         let narrow = meta.dtype == "uint16";
@@ -342,45 +526,63 @@ pub fn write_loom(checkpoint: &Checkpoint, path: &Path) -> Result<()> {
         let mut cell_offset = 0;
         let mut overflow = 0u64;
         for i in 0..checkpoint.manifest.batches.len() {
-            let batch = checkpoint.read_batch(i)?;
+            let limit = output_limit(&mut budget_bytes)?;
+            let batch = checkpoint.read_batch_with_limit(i, limit)?;
+            let batch_bytes = batch.estimated_memory_bytes();
+            check_output_usage(
+                batch_bytes.saturating_add(estimated_cell_metadata_bytes(checkpoint, &batch)),
+                limit,
+                "cell_metadata",
+            )?;
+            write_cell_metadata(checkpoint, &batch, &ids, samples.as_ref(), cell_offset)?;
             let width = batch.keys.len();
             if width == 0 {
                 continue;
             }
-            for start in (0..genes).step_by(256) {
-                let end = (start + 256).min(genes);
-                let mut total = ndarray::Array2::<f32>::zeros((end - start, width));
-                for (l, target) in targets.iter().enumerate() {
-                    let mut tile = ndarray::Array2::<u32>::zeros((end - start, width));
-                    for (c, row) in batch.layers[l].iter().enumerate() {
-                        let first = row.partition_point(|&(g, _)| (g as usize) < start);
-                        let last = row.partition_point(|&(g, _)| (g as usize) < end);
-                        for &(g, v) in &row[first..last] {
-                            let position = (g as usize - start, c);
-                            tile[position] = v;
-                            total[position] += v as f32;
+            let available = limit.saturating_sub(batch_bytes);
+            let (gene_tile, cell_tile) = loom_tile_shape(genes, width, available)?;
+            for cell_start in (0..width).step_by(cell_tile.max(1)) {
+                let cell_end = (cell_start + cell_tile).min(width);
+                for start in (0..genes).step_by(gene_tile.max(1)) {
+                    let end = (start + gene_tile).min(genes);
+                    let mut total =
+                        ndarray::Array2::<f32>::zeros((end - start, cell_end - cell_start));
+                    for (l, target) in targets.iter().enumerate() {
+                        let mut tile =
+                            ndarray::Array2::<u32>::zeros((end - start, cell_end - cell_start));
+                        for (tile_cell, c) in (cell_start..cell_end).enumerate() {
+                            let row = &batch.layers[l][c];
+                            let first = row.partition_point(|&(g, _)| (g as usize) < start);
+                            let last = row.partition_point(|&(g, _)| (g as usize) < end);
+                            for &(g, v) in &row[first..last] {
+                                let position = (g as usize - start, tile_cell);
+                                tile[position] = v;
+                                total[position] += v as f32;
+                            }
+                        }
+                        if narrow {
+                            let narrowed = tile.mapv(|v| {
+                                if v > u16::MAX as u32 {
+                                    overflow += 1;
+                                }
+                                v.min(u16::MAX as u32) as u16
+                            });
+                            target.write_slice(
+                                narrowed.view(),
+                                (start..end, cell_offset + cell_start..cell_offset + cell_end),
+                            )?;
+                        } else {
+                            target.write_slice(
+                                tile.view(),
+                                (start..end, cell_offset + cell_start..cell_offset + cell_end),
+                            )?;
                         }
                     }
-                    if narrow {
-                        let narrowed = tile.mapv(|v| {
-                            if v > u16::MAX as u32 {
-                                overflow += 1;
-                            }
-                            v.min(u16::MAX as u32) as u16
-                        });
-                        target.write_slice(
-                            narrowed.view(),
-                            (start..end, cell_offset..cell_offset + width),
-                        )?;
-                    } else {
-                        target.write_slice(
-                            tile.view(),
-                            (start..end, cell_offset..cell_offset + width),
-                        )?;
-                    }
+                    total_dataset.write_slice(
+                        total.view(),
+                        (start..end, cell_offset + cell_start..cell_offset + cell_end),
+                    )?;
                 }
-                total_dataset
-                    .write_slice(total.view(), (start..end, cell_offset..cell_offset + width))?;
             }
             cell_offset += width;
         }
@@ -428,6 +630,27 @@ mod tests {
     }
 
     #[test]
+    fn sparse_and_dense_output_tiles_shrink_to_the_available_budget() {
+        let batch = SparseBatch {
+            keys: vec!["|a".into(), "|b".into(), "|c".into()],
+            layers: (0..3)
+                .map(|_| {
+                    vec![
+                        vec![(0, 1), (1, 1)],
+                        vec![(0, 1), (1, 1)],
+                        vec![(0, 1), (1, 1)],
+                    ]
+                })
+                .collect(),
+        };
+        assert_eq!(h5ad_tile_end(&batch, 0, 900).unwrap(), 1);
+        assert_eq!(h5ad_tile_end(&batch, 1, 900).unwrap(), 2);
+        let (genes, cells) = loom_tile_shape(1_000, 100, 1_200).unwrap();
+        assert_eq!((genes, cells), (100, 1));
+        assert!(genes * cells * 12 <= 1_200);
+    }
+
+    #[test]
     fn streams_all_formats_and_preserves_exact_layers() {
         let dir = tempfile::tempdir().unwrap();
         let mut checkpoint =
@@ -446,8 +669,8 @@ mod tests {
         checkpoint.finish_source(0).unwrap();
         let h5ad = dir.path().join("test.h5ad");
         let loom = dir.path().join("test.loom");
-        write_h5ad(&checkpoint, &h5ad).unwrap();
-        write_loom(&checkpoint, &loom).unwrap();
+        write_h5ad_with_budget(&checkpoint, &h5ad, || 256 * 1024).unwrap();
+        write_loom_with_budget(&checkpoint, &loom, || 256 * 1024).unwrap();
         let file = hdf5::File::open(&h5ad).unwrap();
         assert_eq!(
             file.dataset("layers/spliced/data")
@@ -485,6 +708,68 @@ mod tests {
             file.dataset("matrix").unwrap().read_raw::<f32>().unwrap(),
             [70_000., 3., 2., 2.]
         );
+    }
+
+    #[test]
+    fn writers_stream_large_batches_through_small_conversion_tiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut metadata = Metadata::test_metadata();
+        metadata.genes = (0..512)
+            .map(|i| crate::count_checkpoint::Gene {
+                id: format!("G{i}"),
+                name: format!("gene{i}"),
+                chrom: "1".into(),
+                strand: "+".into(),
+                start: i as i64,
+                end: i as i64 + 1,
+            })
+            .collect();
+        let mut checkpoint = Checkpoint::create(&dir.path().join("counts"), metadata).unwrap();
+        let keys: Vec<_> = (0..100).map(|cell| format!("|c{cell}")).collect();
+        let mut layers = std::collections::HashMap::new();
+        for (name, offset, value) in [
+            ("spliced", 0, 1),
+            ("unspliced", 50, 2),
+            ("ambiguous", 100, 3),
+        ] {
+            let mut values = ndarray::Array2::<u32>::zeros((512, 100));
+            for cell in 0..100 {
+                for gene in 0..50 {
+                    values[(offset + gene, cell)] = value;
+                }
+            }
+            layers.insert(name.to_string(), values);
+        }
+        checkpoint.commit_batch(0, 1, &layers, &keys).unwrap();
+        checkpoint.finish_source(0).unwrap();
+        let h5ad = dir.path().join("tiled.h5ad");
+        let loom = dir.path().join("tiled.loom");
+        write_h5ad_with_budget(&checkpoint, &h5ad, || 512 * 1024).unwrap();
+        write_loom_with_budget(&checkpoint, &loom, || 512 * 1024).unwrap();
+
+        let file = hdf5::File::open(&h5ad).unwrap();
+        assert_eq!(
+            file.dataset("layers/spliced/data")
+                .unwrap()
+                .read_raw::<u32>()
+                .unwrap(),
+            vec![1; 5_000]
+        );
+        let x = file.dataset("X/data").unwrap().read_raw::<f32>().unwrap();
+        assert_eq!(x.len(), 15_000);
+        assert_eq!(&x[..50], &[1.; 50]);
+        let loom = hdf5::File::open(&loom).unwrap();
+        let matrix = loom.dataset("matrix").unwrap().read_raw::<f32>().unwrap();
+        assert_eq!(matrix[0], 1.);
+        assert_eq!(matrix[50 * 100], 2.);
+        assert_eq!(matrix[100 * 100], 3.);
+        let spliced = loom
+            .dataset("layers/spliced")
+            .unwrap()
+            .read_raw::<u32>()
+            .unwrap();
+        assert_eq!(spliced[0], 1);
+        assert_eq!(spliced[51 * 100], 0);
     }
 
     #[test]
@@ -541,13 +826,43 @@ mod tests {
     }
 
     #[test]
+    fn output_budget_failure_retains_checkpoint_and_publishes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut checkpoint =
+            Checkpoint::create(&dir.path().join("counts"), Metadata::test_metadata()).unwrap();
+        let layers = [
+            ("spliced".into(), array![[1], [0]]),
+            ("unspliced".into(), array![[0], [0]]),
+            ("ambiguous".into(), array![[0], [0]]),
+        ]
+        .into();
+        checkpoint
+            .commit_batch(0, 1, &layers, &["|a".into()])
+            .unwrap();
+        checkpoint.finish_source(0).unwrap();
+        let shard = checkpoint.root.join(&checkpoint.manifest.batches[0].file);
+        let output = dir.path().join("too-small.h5ad");
+
+        let error = write_h5ad_with_budget(&checkpoint, &output, || 1)
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("component=checkpoint_sparse_batch"),
+            "{error}"
+        );
+        assert!(shard.exists());
+        assert!(!output.exists());
+    }
+
+    #[test]
     fn empty_checkpoint_writes_valid_zero_cell_shapes() {
         let dir = tempfile::tempdir().unwrap();
         let mut c =
             Checkpoint::create(&dir.path().join("counts"), Metadata::test_metadata()).unwrap();
         c.finish_source(0).unwrap();
         let out = dir.path().join("empty.h5ad");
-        write_h5ad(&c, &out).unwrap();
+        write_h5ad_with_budget(&c, &out, || 256 * 1024).unwrap();
         let file = hdf5::File::open(&out).unwrap();
         assert_eq!(
             file.dataset("X/indptr").unwrap().read_raw::<i64>().unwrap(),

@@ -30,6 +30,7 @@ pub mod count_checkpoint;
 pub mod count_output;
 #[cfg(all(test, feature = "bam"))]
 mod count_regression;
+pub(crate) mod resource_budget;
 // shortcut: these allowlisted Clippy lints remain in inherited modules; remove each allowance when that module gets a focused, tested cleanup.
 #[allow(
     clippy::collapsible_if,

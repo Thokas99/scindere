@@ -164,6 +164,58 @@ pub struct SparseBatch {
     pub keys: Vec<String>,
     pub layers: Vec<Vec<SparseRow>>,
 }
+impl SparseBatch {
+    pub(crate) fn estimated_memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.keys
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>()),
+            )
+            .saturating_add(
+                self.keys
+                    .iter()
+                    .map(|key| key.capacity().saturating_add(1))
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(
+                self.layers
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Vec<SparseRow>>()),
+            )
+            .saturating_add(
+                self.layers
+                    .iter()
+                    .map(|rows| {
+                        rows.capacity()
+                            .saturating_mul(std::mem::size_of::<SparseRow>())
+                            .saturating_add(
+                                rows.iter()
+                                    .map(|row| {
+                                        row.capacity()
+                                            .saturating_mul(std::mem::size_of::<(u32, u32)>())
+                                    })
+                                    .fold(0usize, usize::saturating_add),
+                            )
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+    }
+}
+
+fn check_sparse_decode_limit(estimated_bytes: usize, max_bytes: usize) -> Result<()> {
+    ensure!(
+        estimated_bytes <= max_bytes,
+        "output memory budget exceeded: component=checkpoint_sparse_batch estimated_bytes={estimated_bytes} effective_limit_bytes={max_bytes}; checkpoints retained; rerun with smaller --cell-batch-size or a larger memory allocation"
+    );
+    Ok(())
+}
+
+fn charge_sparse_decode(used: &mut usize, bytes: usize, max_bytes: usize) -> Result<()> {
+    *used = used.saturating_add(bytes);
+    check_sparse_decode_limit(*used, max_bytes)
+}
+
 pub struct Checkpoint {
     pub root: PathBuf,
     pub manifest: Manifest,
@@ -265,6 +317,13 @@ impl Checkpoint {
         })
     }
     pub fn resume(root: &Path, metadata: &Metadata) -> Result<Self> {
+        Self::resume_with_budget(root, metadata, || usize::MAX)
+    }
+    pub(crate) fn resume_with_budget(
+        root: &Path,
+        metadata: &Metadata,
+        mut budget_bytes: impl FnMut() -> usize,
+    ) -> Result<Self> {
         let lock = Self::lock(root)?;
         let mut out = Self::open(root)?;
         ensure!(
@@ -273,7 +332,7 @@ impl Checkpoint {
         );
         out._lock = Some(lock);
         for i in 0..out.manifest.batches.len() {
-            out.read_batch(i)?;
+            out.read_batch_with_limit(i, budget_bytes())?;
         }
         if out.manifest.version == 1 {
             out.save_metadata()?;
@@ -427,7 +486,29 @@ impl Checkpoint {
         self.save()
     }
     pub fn read_batch(&self, index: usize) -> Result<SparseBatch> {
+        self.read_batch_with_limit(index, usize::MAX)
+    }
+    pub fn read_batch_with_limit(&self, index: usize, max_bytes: usize) -> Result<SparseBatch> {
         let info = self.manifest.batches.get(index).context("missing batch")?;
+        let rows_bytes = info
+            .rows
+            .saturating_mul(std::mem::size_of::<String>())
+            .saturating_add(
+                self.manifest
+                    .metadata
+                    .layers
+                    .len()
+                    .saturating_mul(info.rows)
+                    .saturating_mul(std::mem::size_of::<SparseRow>()),
+            );
+        let mut estimated_bytes = (64 * 1024usize)
+            .saturating_add(std::mem::size_of::<SparseBatch>())
+            .saturating_add(
+                std::mem::size_of::<Vec<SparseRow>>()
+                    .saturating_mul(self.manifest.metadata.layers.len()),
+            )
+            .saturating_add(rows_bytes);
+        check_sparse_decode_limit(estimated_bytes, max_bytes)?;
         let mut r = GzDecoder::new(BufReader::new(File::open(self.root.join(&info.file))?))
             .take(MAX_SHARD_BYTES + 1);
         let mut magic = [0; 8];
@@ -441,6 +522,11 @@ impl Checkpoint {
         for _ in 0..info.rows {
             let n = get_u64(&mut r)?;
             ensure!(n <= 1_048_576, "cell identity exceeds size limit");
+            charge_sparse_decode(
+                &mut estimated_bytes,
+                usize::try_from(n)?.saturating_add(32),
+                max_bytes,
+            )?;
             let mut key = vec![0; n as usize];
             r.read_exact(&mut key)?;
             keys.push(String::from_utf8(key)?);
@@ -455,6 +541,13 @@ impl Checkpoint {
                     n <= self.manifest.metadata.genes.len() as u64,
                     "invalid row nonzero count"
                 );
+                charge_sparse_decode(
+                    &mut estimated_bytes,
+                    usize::try_from(n)?
+                        .saturating_mul(std::mem::size_of::<(u32, u32)>())
+                        .saturating_mul(2),
+                    max_bytes,
+                )?;
                 let mut row = Vec::with_capacity((n as usize).min(4096));
                 let mut last = None;
                 for _ in 0..n {
@@ -583,6 +676,64 @@ mod tests {
         drop(store);
         let reopened = Checkpoint::resume(&root, &metadata).unwrap();
         assert_eq!(reopened.read_batch(0).unwrap().layers, batch.layers);
+    }
+
+    #[test]
+    fn limited_sparse_decode_fails_without_removing_the_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("counts");
+        let mut store = Checkpoint::create(&root, Metadata::test_metadata()).unwrap();
+        let layers = [
+            ("spliced".into(), Array2::ones((2, 100))),
+            ("unspliced".into(), Array2::ones((2, 100))),
+            ("ambiguous".into(), Array2::ones((2, 100))),
+        ]
+        .into();
+        let keys: Vec<_> = (0..100).map(|cell| format!("|c{cell}")).collect();
+        store.commit_batch(0, 0, &layers, &keys).unwrap();
+        let shard = root.join(&store.manifest.batches[0].file);
+
+        let error = store
+            .read_batch_with_limit(0, 80 * 1024)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("component=checkpoint_sparse_batch"),
+            "{error}"
+        );
+        assert!(shard.exists());
+    }
+
+    #[test]
+    fn resume_applies_the_decode_budget_and_preserves_the_checkpoint_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("counts");
+        let metadata = Metadata::test_metadata();
+        let mut store = Checkpoint::create(&root, metadata.clone()).unwrap();
+        let layers = [
+            ("spliced".into(), Array2::ones((2, 100))),
+            ("unspliced".into(), Array2::ones((2, 100))),
+            ("ambiguous".into(), Array2::ones((2, 100))),
+        ]
+        .into();
+        let keys: Vec<_> = (0..100).map(|cell| format!("|c{cell}")).collect();
+        store.commit_batch(0, 1234, &layers, &keys).unwrap();
+        let shard = root.join(&store.manifest.batches[0].file);
+        drop(store);
+
+        let error = Checkpoint::resume_with_budget(&root, &metadata, || 80 * 1024)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("component=checkpoint_sparse_batch"),
+            "{error}"
+        );
+        let reopened = Checkpoint::open(&root).unwrap();
+        assert_eq!(reopened.manifest.batches.len(), 1);
+        assert_eq!(reopened.manifest.sources[0].offset, 1234);
+        assert!(shard.exists());
     }
 
     #[test]
