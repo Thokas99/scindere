@@ -4,9 +4,9 @@ This page tracks implemented work, remaining work and the evidence required to c
 
 ## 1. Global memory accounting and resource-aware execution — Partial
 
-- **Implemented:** Fixed barcode batches, a counting-component estimate, separate sort resource heuristics, and RSS/progress telemetry.
-- **Remaining:** One job budget for annotation, sorting, reads, molecule evidence, dense scratch and output; adaptive batch sizing.
-- **Validation:** Compare estimates with RSS under cgroup and Slurm limits. Force budget failures, resume committed checkpoints, and compare exact counts across batch settings.
+- **Implemented:** Shared Slurm, cgroup v2 and host-memory snapshots with a 15% reserve; scheduler-aware sort limits; counting estimates for reads, evidence, dense scratch, cell keys and checkpoint conversion; adaptive complete-barcode batches; budgeted sparse-shard decoding and tiled H5AD/Loom export; additive resource telemetry.
+- **Remaining:** Bound annotation loading and runtime overhead; calibrate estimates against process RSS and scheduler usage using constrained cgroups, Slurm jobs and representative BAMs. The estimate is not a process-wide RSS limit.
+- **Validation:** Synthetic regressions cover shrinking budgets, oversized groups, checkpoint retention and exact resumed/tiled output. The item remains Partial until constrained cgroup/Slurm and representative-BAM measurement gates pass.
 
 ## 2. Compact molecule evidence — Partial
 

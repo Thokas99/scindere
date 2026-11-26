@@ -25,10 +25,10 @@ pub struct CountingOptions {
     /// Resume counting from this checkpoint (inputs and settings must match)
     #[arg(long)]
     pub resume_from: Option<std::path::PathBuf>,
-    /// Maximum raw barcodes per count batch; groups are never split
+    /// Maximum raw barcodes per count batch; memory may flush earlier, groups stay intact
     #[arg(long, default_value_t = 100)]
     pub cell_batch_size: usize,
-    /// MiB budget per count read/evidence/scratch component (not total job RSS)
+    /// MiB ceiling for estimated count components (not total job RSS)
     #[arg(long, default_value_t = 512)]
     pub count_memory_mb: usize,
     /// Append structured phase and progress events to this JSONL file

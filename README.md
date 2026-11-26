@@ -21,15 +21,17 @@ analysis but does not infer velocity; molecule classification follows velocyto.
 
 ## Capabilities
 
-- **Memory-aware processing:** bounds counting batches while keeping each barcode group intact.
+- **Memory-aware processing:** adapts complete-barcode batches and checkpoint export to available memory.
 - **Recoverable execution:** resumes validated checkpoints and exports completed runs without source alignments.
 - **Efficient storage:** commits compressed sparse count shards and streams them to output.
 - **Platform flexibility:** generic BAM, 10x Genomics, BD Rhapsody, DropEst and Smart-seq2 workflows.
 - **Interoperability:** H5AD or Loom output with separate spliced, unspliced and ambiguous layers.
-- **HPC readiness:** Slurm and Apptainer examples, telemetry and scheduler-aware sorting controls.
+- **HPC readiness:** Slurm and Apptainer examples, telemetry and scheduler-aware memory controls.
 
-The `--count-memory-mb` estimate covers counting components, not total process
-RSS; annotation, sorting and output use additional memory.
+The `--count-memory-mb` option caps estimated counting components, not total
+process RSS. Resource snapshots also adjust sorting, counting and checkpoint
+export to Slurm, cgroup or host memory capacity. Annotation and runtime overhead
+remain outside the counting estimate.
 
 ## Installation
 

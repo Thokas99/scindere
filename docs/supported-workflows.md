@@ -74,5 +74,6 @@ examples/slurm/scindere.sbatch
 
 The repository also includes an [Apptainer definition](https://github.com/Thokas99/scindere/blob/main/apptainer/scindere.def)
 for a Linux image with HDF5 runtime libraries. The `--count-memory-mb` setting
-estimates counting components, not total job RSS; annotation, sorting, output
-and runtime overhead need additional memory. See [Configuration](configuration.md).
+caps estimated counting components, not total job RSS. Resource snapshots also
+adjust sorting and checkpoint export to available capacity; annotation and
+runtime overhead remain outside the count estimate. See [Configuration](configuration.md).
