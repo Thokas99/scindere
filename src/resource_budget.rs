@@ -117,8 +117,13 @@ impl ResourceBudget {
             .0
             .unwrap_or_default()
             .saturating_mul(1024);
-        let safe_mb = self.snapshot(baseline).safe_batch_capacity_bytes / MIB;
-        requested_mb.min(usize::try_from(safe_mb).unwrap_or(usize::MAX))
+        self.snapshot(baseline).limit_mb(requested_mb)
+    }
+}
+
+impl ResourceSnapshot {
+    pub(crate) fn limit_mb(&self, requested_mb: usize) -> usize {
+        capped_memory_mb(requested_mb, self.safe_batch_capacity_bytes)
     }
 }
 
@@ -272,6 +277,10 @@ fn safe_capacity_bytes(allocation_ceiling_bytes: u64, current_usage_bytes: u64) 
         .saturating_sub(reserve_bytes(allocation_ceiling_bytes))
 }
 
+fn capped_memory_mb(requested_mb: usize, safe_capacity_bytes: u64) -> usize {
+    requested_mb.min(usize::try_from(safe_capacity_bytes / MIB).unwrap_or(usize::MAX))
+}
+
 fn parse_u64(value: &str) -> Option<u64> {
     value.trim().parse().ok()
 }
@@ -411,5 +420,11 @@ mod tests {
             snapshot.safe_batch_capacity_bytes,
             (512 * MIB) - reserve_bytes(512 * MIB)
         );
+    }
+
+    #[test]
+    fn sort_memory_is_capped_by_shared_safe_capacity() {
+        assert_eq!(capped_memory_mb(1024, 512 * MIB), 512);
+        assert_eq!(capped_memory_mb(256, 512 * MIB), 256);
     }
 }
