@@ -148,18 +148,20 @@ fn slurm_limit_candidate(
     cpus_per_task: Option<&str>,
     cpus_on_node: Option<&str>,
 ) -> Option<LimitCandidate> {
-    if let Some(bytes) = per_node_mb
-        .and_then(parse_u64)
-        .and_then(|mb| mb.checked_mul(MIB))
-    {
-        return Some(LimitCandidate {
-            source: "slurm_mem_per_node",
-            ceiling_bytes: bytes,
-            current_bytes: None,
-        });
+    if let Some(mb) = per_node_mb.and_then(parse_u64) {
+        if mb == 0 {
+            return None;
+        }
+        if let Some(bytes) = mb.checked_mul(MIB) {
+            return Some(LimitCandidate {
+                source: "slurm_mem_per_node",
+                ceiling_bytes: bytes,
+                current_bytes: None,
+            });
+        }
     }
 
-    let per_cpu = per_cpu_mb.and_then(parse_u64)?;
+    let per_cpu = per_cpu_mb.and_then(parse_u64).filter(|mb| *mb > 0)?;
     let cpus = cpus_per_task
         .and_then(parse_u64)
         .or_else(|| cpus_on_node.and_then(parse_u64))?;
@@ -347,6 +349,12 @@ mod tests {
             slurm_limit_bytes(None, Some("64"), Some("2"), None),
             Some(128 * MIB)
         );
+    }
+
+    #[test]
+    fn zero_slurm_memory_means_no_finite_limit_candidate() {
+        assert_eq!(slurm_limit_bytes(Some("0"), None, None, None), None);
+        assert_eq!(slurm_limit_bytes(None, Some("0"), Some("8"), None), None);
     }
 
     #[test]

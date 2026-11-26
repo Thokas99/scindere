@@ -168,19 +168,6 @@ fn estimated_checkpoint_bytes(cell_key_bytes: usize, cells: usize, layers: usize
         .saturating_add(64 * 1024)
 }
 
-#[cfg(feature = "bam")]
-fn has_cell(cells: &HashSet<String>, sample: &str, barcode: &str) -> bool {
-    let sample = sample.as_bytes();
-    let barcode = barcode.as_bytes();
-    cells.iter().any(|cell| {
-        let cell = cell.as_bytes();
-        cell.len() == sample.len().saturating_add(1).saturating_add(barcode.len())
-            && cell.get(..sample.len()) == Some(sample)
-            && cell.get(sample.len()) == Some(&b'|')
-            && cell.get(sample.len() + 1..) == Some(barcode)
-    })
-}
-
 impl ExInCounter {
     /// Creates a new `ExInCounter`. Sets up UMI extension mode, barcode/UMI tag
     /// names, and report settings.
@@ -1416,6 +1403,8 @@ impl ExInCounter {
         // corrupt UMI deduplication.
         let mut cell_batch: HashSet<String> = HashSet::new();
         let mut cell_batch_bcs: HashSet<String> = HashSet::new();
+        let mut cell_batch_order: Vec<String> = Vec::new();
+        let mut cell_batch_end_offsets: Vec<u64> = Vec::new();
         let mut reads_to_count: Vec<Read> = Vec::new();
         let mut nth = 0usize;
         let mut no_sample_tag_count = 0usize;
@@ -1606,25 +1595,29 @@ impl ExInCounter {
             let raw_barcode_boundary = r_opt
                 .as_ref()
                 .is_none_or(|read| !cell_batch_bcs.contains(&read.bc));
+            if raw_barcode_boundary {
+                if let Some(end_offset) = cell_batch_end_offsets.last_mut() {
+                    *end_offset = next_record_offset;
+                }
+            }
+            let mut next_cell_key = r_opt
+                .as_ref()
+                .map(|read| format!("{}|{}", read.sample, read.bc));
             let mut projected_memory = batch_memory;
             let next_read_bytes = r_opt.as_ref().map(estimated_read_bytes).unwrap_or(0);
             if let Some(read) = &r_opt {
-                let new_cell = !has_cell(&cell_batch, &read.sample, &read.bc);
+                let new_cell = !cell_batch.contains(next_cell_key.as_ref().unwrap());
                 let new_raw_barcode = !cell_batch_bcs.contains(&read.bc);
-                if new_cell {
-                    projected_memory.cell_key_bytes = projected_memory
+                projected_memory.cell_key_bytes =
+                    projected_memory
                         .cell_key_bytes
                         .saturating_add(estimated_cell_key_bytes(
-                            read.sample
-                                .len()
-                                .saturating_add(1)
-                                .saturating_add(read.bc.len()),
+                            next_cell_key.as_ref().unwrap().len(),
                         ));
-                }
                 if new_raw_barcode {
                     projected_memory.cell_key_bytes = projected_memory
                         .cell_key_bytes
-                        .saturating_add(estimated_cell_key_bytes(read.bc.len()));
+                        .saturating_add(estimated_cell_key_bytes(read.bc.len()).saturating_mul(2));
                 }
                 projected_memory.read_bytes =
                     projected_memory.read_bytes.saturating_add(next_read_bytes);
@@ -1671,12 +1664,17 @@ impl ExInCounter {
             if flush {
                 nth += 1;
                 let batch_raw_barcodes = cell_batch_bcs.len();
-                let batch_cells = cell_batch.len();
                 let batch_records = reads_to_count.len();
                 let mut flush_memory = batch_memory;
                 if r_opt.is_some() {
                     flush_memory.read_bytes =
                         flush_memory.read_bytes.saturating_add(next_read_bytes);
+                    flush_memory.cell_key_bytes =
+                        flush_memory
+                            .cell_key_bytes
+                            .saturating_add(estimated_cell_key_bytes(
+                                next_cell_key.as_ref().unwrap().len(),
+                            ));
                 }
                 flush_memory.check("read_buffer")?;
                 let batch_read_bytes = flush_memory.read_bytes;
@@ -1688,65 +1686,63 @@ impl ExInCounter {
                     reads_to_count.len()
                 );
 
-                let (mut dict_layer_columns, mut list_bcs) =
-                    self.count_cell_batch_inner(&cell_batch, &mut reads_to_count, flush_memory)?;
-
-                if !self.filter_mode {
-                    warn!("The barcode selection mode is off, no cell events will be identified by <80 counts");
-                    let spliced = dict_layer_columns
-                        .get("spliced")
-                        .map(|a| a.sum_axis(ndarray::Axis(0)));
-                    let unspliced = dict_layer_columns
-                        .get("unspliced")
-                        .map(|a| a.sum_axis(ndarray::Axis(0)));
-                    let tot_mol: ndarray::Array1<u32> = match (spliced, unspliced) {
-                        (Some(s), Some(u)) => s + u,
-                        (Some(s), None) => s,
-                        (None, Some(u)) => u,
-                        (None, None) => ndarray::Array1::zeros(list_bcs.len()),
-                    };
-                    let keep: Vec<bool> = tot_mol.iter().map(|&v| v > 80).collect();
-                    let n_kept = keep.iter().filter(|&&k| k).count();
-                    debug!(
-                        "{} of {} barcodes pass >80 count threshold",
-                        n_kept,
-                        list_bcs.len()
-                    );
-                    list_bcs = list_bcs
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(i, bc)| keep[i].then_some(bc))
-                        .collect();
-                    for arr in dict_layer_columns.values_mut() {
-                        let indices: Vec<usize> = keep
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, &k)| k.then_some(i))
-                            .collect();
-                        *arr = arr.select(ndarray::Axis(1), &indices);
+                match self.count_cell_batch_inner(&cell_batch, &mut reads_to_count, flush_memory) {
+                    Ok((mut dict_layer_columns, mut list_bcs)) => {
+                        if !self.filter_mode {
+                            warn!("The barcode selection mode is off, no cell events will be identified by <80 counts");
+                        }
+                        self.filter_output_cells(&mut dict_layer_columns, &mut list_bcs);
+                        let emitted_cells = list_bcs.len();
+                        emit(dict_layer_columns, list_bcs, next_record_offset)?;
+                        completed_barcodes =
+                            completed_barcodes.saturating_add(batch_raw_barcodes as u64);
+                        completed_cells = completed_cells.saturating_add(emitted_cells as u64);
+                        if let Some(callback) = progress.as_mut() {
+                            (**callback)(CountProgress {
+                                records_processed,
+                                completed_barcodes,
+                                completed_cells,
+                                active_barcodes: batch_raw_barcodes,
+                                active_cells: emitted_cells,
+                                active_records: batch_records,
+                                estimated_read_bytes: batch_read_bytes,
+                                estimated_dense_bytes: batch_dense_bytes,
+                                elapsed_seconds: count_started.elapsed().as_secs_f64(),
+                                cursor: next_record_offset,
+                                batch_committed: true,
+                            })?;
+                        }
                     }
-                }
-                let emitted_cells = list_bcs.len();
-                emit(dict_layer_columns, list_bcs, next_record_offset)?;
-                completed_barcodes = completed_barcodes.saturating_add(batch_raw_barcodes as u64);
-                completed_cells = completed_cells.saturating_add(emitted_cells as u64);
-                if let Some(callback) = progress.as_mut() {
-                    (**callback)(CountProgress {
-                        records_processed,
-                        completed_barcodes,
-                        completed_cells,
-                        active_barcodes: batch_raw_barcodes,
-                        active_cells: emitted_cells,
-                        active_records: batch_records,
-                        estimated_read_bytes: batch_read_bytes,
-                        estimated_dense_bytes: batch_dense_bytes,
-                        elapsed_seconds: count_started.elapsed().as_secs_f64(),
-                        cursor: next_record_offset,
-                        batch_committed: true,
-                    })?;
+                    Err(error)
+                        if cell_batch_size > 1
+                            && cell_batch_bcs.len() > 1
+                            && error.to_string().contains("component=molecule_evidence") =>
+                    {
+                        cell_batch.clear();
+                        cell_batch_bcs.clear();
+                        if !self.filter_mode {
+                            warn!("The barcode selection mode is off, no cell events will be identified by <80 counts");
+                        }
+                        self.count_raw_barcode_groups(
+                            &cell_batch_order,
+                            &cell_batch_end_offsets,
+                            &mut reads_to_count,
+                            flush_memory,
+                            batch_read_bytes,
+                            records_processed,
+                            &mut completed_barcodes,
+                            &mut completed_cells,
+                            count_started,
+                            &mut progress,
+                            &mut emit,
+                        )?;
+                    }
+                    Err(error) => return Err(error),
                 }
                 cell_batch.clear();
                 cell_batch_bcs.clear();
+                cell_batch_order.clear();
+                cell_batch_end_offsets.clear();
                 batch_memory = BatchMemory::new(requested_limit_bytes, effective_limit);
                 reset_read_buffer(&mut reads_to_count, effective_limit);
                 for fi in self.feature_indexes.values_mut() {
@@ -1759,7 +1755,8 @@ impl ExInCounter {
 
             match r_opt {
                 Some(r) => {
-                    let new_cell = !has_cell(&cell_batch, &r.sample, &r.bc);
+                    let cell_key = next_cell_key.take().unwrap();
+                    let new_cell = !cell_batch.contains(&cell_key);
                     if new_cell {
                         batch_memory.cell_key_bytes =
                             batch_memory
@@ -1771,7 +1768,7 @@ impl ExInCounter {
                     if !cell_batch_bcs.contains(&r.bc) {
                         batch_memory.cell_key_bytes = batch_memory
                             .cell_key_bytes
-                            .saturating_add(estimated_cell_key_bytes(r.bc.len()));
+                            .saturating_add(estimated_cell_key_bytes(r.bc.len()).saturating_mul(2));
                     }
                     batch_memory.dense_bytes = estimated_dense_bytes(
                         self.geneid2ix.len(),
@@ -1788,8 +1785,11 @@ impl ExInCounter {
                         .read_bytes
                         .saturating_add(estimated_read_bytes(&r));
                     batch_memory.check("read_buffer")?;
-                    cell_batch_bcs.insert(r.bc.clone());
-                    cell_batch.insert(format!("{}|{}", r.sample, r.bc));
+                    if cell_batch_bcs.insert(r.bc.clone()) {
+                        cell_batch_order.push(r.bc.clone());
+                        cell_batch_end_offsets.push(0);
+                    }
+                    cell_batch.insert(cell_key);
                     reads_to_count.push(r);
                 }
                 None => break,
@@ -1803,12 +1803,163 @@ impl ExInCounter {
         Ok(())
     }
 
+    #[cfg(feature = "bam")]
+    fn filter_output_cells(
+        &self,
+        layers: &mut HashMap<String, ndarray::Array2<u32>>,
+        cells: &mut Vec<String>,
+    ) {
+        if self.filter_mode {
+            return;
+        }
+        let spliced = layers
+            .get("spliced")
+            .map(|array| array.sum_axis(ndarray::Axis(0)));
+        let unspliced = layers
+            .get("unspliced")
+            .map(|array| array.sum_axis(ndarray::Axis(0)));
+        let totals: ndarray::Array1<u32> = match (spliced, unspliced) {
+            (Some(s), Some(u)) => s + u,
+            (Some(s), None) => s,
+            (None, Some(u)) => u,
+            (None, None) => ndarray::Array1::zeros(cells.len()),
+        };
+        let keep: Vec<bool> = totals.iter().map(|&value| value > 80).collect();
+        let n_kept = keep.iter().filter(|&&value| value).count();
+        debug!(
+            "{} of {} barcodes pass >80 count threshold",
+            n_kept,
+            cells.len()
+        );
+        *cells = std::mem::take(cells)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, cell)| keep[index].then_some(cell))
+            .collect();
+        for array in layers.values_mut() {
+            let indices: Vec<usize> = keep
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &value)| value.then_some(index))
+                .collect();
+            *array = array.select(ndarray::Axis(1), &indices);
+        }
+    }
+
+    #[cfg(feature = "bam")]
+    #[allow(clippy::too_many_arguments)]
+    fn count_raw_barcode_groups(
+        &mut self,
+        barcode_order: &[String],
+        end_offsets: &[u64],
+        reads: &mut [Read],
+        memory: BatchMemory,
+        batch_read_bytes: usize,
+        records_processed: u64,
+        completed_barcodes: &mut u64,
+        completed_cells: &mut u64,
+        count_started: Instant,
+        progress: &mut Option<&mut dyn FnMut(CountProgress) -> anyhow::Result<()>>,
+        emit: &mut impl FnMut(
+            crate::count_checkpoint::DenseLayers,
+            Vec<String>,
+            u64,
+        ) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            barcode_order.len() == end_offsets.len(),
+            "raw-barcode group cursor mismatch"
+        );
+        let order_by_barcode: HashMap<_, _> = barcode_order
+            .iter()
+            .enumerate()
+            .map(|(index, barcode)| (barcode.as_str(), index))
+            .collect();
+        reads.sort_by(|a, b| a.bc.cmp(&b.bc));
+        let mut ranges = Vec::with_capacity(barcode_order.len());
+        let retry_index_bytes = barcode_order.len().saturating_mul(
+            std::mem::size_of::<(&str, usize)>().saturating_add(std::mem::size_of::<(
+                usize,
+                usize,
+                usize,
+            )>()),
+        );
+        let mut start = 0;
+        while start < reads.len() {
+            let barcode = reads[start].bc.as_str();
+            let order = *order_by_barcode
+                .get(barcode)
+                .ok_or_else(|| anyhow::anyhow!("missing raw-barcode group {barcode:?}"))?;
+            let mut end = start + 1;
+            while end < reads.len() && reads[end].bc == barcode {
+                end += 1;
+            }
+            ranges.push((order, start, end));
+            start = end;
+        }
+        ranges.sort_unstable_by_key(|(order, _, _)| *order);
+        anyhow::ensure!(
+            ranges.len() == barcode_order.len(),
+            "raw-barcode group count differs from buffered reads"
+        );
+
+        for (order, start, end) in ranges {
+            for index in self.feature_indexes.values_mut() {
+                index.reset();
+            }
+            for index in self.mask_indexes.values_mut() {
+                index.reset();
+            }
+            let cells: HashSet<_> = reads[start..end]
+                .iter()
+                .map(|read| format!("{}|{}", read.sample, read.bc))
+                .collect();
+            let mut group_memory = memory;
+            group_memory.read_bytes = batch_read_bytes;
+            group_memory.evidence_bytes = 0;
+            group_memory.cell_key_bytes = group_memory
+                .cell_key_bytes
+                .saturating_add(retry_index_bytes);
+            group_memory.dense_bytes =
+                estimated_dense_bytes(self.geneid2ix.len(), cells.len(), self.logic.layers().len());
+            group_memory.checkpoint_bytes = estimated_checkpoint_bytes(
+                group_memory.cell_key_bytes,
+                cells.len(),
+                self.logic.layers().len(),
+            );
+            let (mut layers, mut output_cells) =
+                self.count_cell_batch_inner(&cells, &mut reads[start..end], group_memory)?;
+            self.filter_output_cells(&mut layers, &mut output_cells);
+            let emitted_cells = output_cells.len();
+            let cursor = end_offsets[order];
+            emit(layers, output_cells, cursor)?;
+            *completed_barcodes = completed_barcodes.saturating_add(1);
+            *completed_cells = completed_cells.saturating_add(emitted_cells as u64);
+            if let Some(callback) = progress.as_mut() {
+                (**callback)(CountProgress {
+                    records_processed,
+                    completed_barcodes: *completed_barcodes,
+                    completed_cells: *completed_cells,
+                    active_barcodes: 1,
+                    active_cells: emitted_cells,
+                    active_records: end - start,
+                    estimated_read_bytes: batch_read_bytes,
+                    estimated_dense_bytes: group_memory.dense_bytes,
+                    elapsed_seconds: count_started.elapsed().as_secs_f64(),
+                    cursor,
+                    batch_committed: true,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Dispatch to stranded / non_stranded batch counting.
     #[cfg(feature = "bam")]
     fn count_cell_batch_inner(
         &mut self,
         cell_batch: &HashSet<String>,
-        reads_to_count: &mut Vec<Read>,
+        reads_to_count: &mut [Read],
         memory: BatchMemory,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         if self.logic.stranded() {
@@ -1827,7 +1978,7 @@ impl ExInCounter {
     fn count_cell_batch_stranded_inner(
         &mut self,
         cell_batch: &HashSet<String>,
-        reads_to_count: &mut Vec<Read>,
+        reads_to_count: &mut [Read],
         mut memory: BatchMemory,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
@@ -1891,7 +2042,7 @@ impl ExInCounter {
     fn count_cell_batch_stranded_discordant_inner(
         &mut self,
         cell_batch: &HashSet<String>,
-        reads_to_count: &mut Vec<Read>,
+        reads_to_count: &mut [Read],
         mut memory: BatchMemory,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
@@ -1943,7 +2094,7 @@ impl ExInCounter {
     fn count_cell_batch_non_stranded_inner(
         &mut self,
         cell_batch: &HashSet<String>,
-        reads_to_count: &mut Vec<Read>,
+        reads_to_count: &mut [Read],
         mut memory: BatchMemory,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();

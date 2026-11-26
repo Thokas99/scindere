@@ -317,6 +317,13 @@ impl Checkpoint {
         })
     }
     pub fn resume(root: &Path, metadata: &Metadata) -> Result<Self> {
+        Self::resume_with_budget(root, metadata, || usize::MAX)
+    }
+    pub(crate) fn resume_with_budget(
+        root: &Path,
+        metadata: &Metadata,
+        mut budget_bytes: impl FnMut() -> usize,
+    ) -> Result<Self> {
         let lock = Self::lock(root)?;
         let mut out = Self::open(root)?;
         ensure!(
@@ -325,7 +332,7 @@ impl Checkpoint {
         );
         out._lock = Some(lock);
         for i in 0..out.manifest.batches.len() {
-            out.read_batch(i)?;
+            out.read_batch_with_limit(i, budget_bytes())?;
         }
         if out.manifest.version == 1 {
             out.save_metadata()?;
@@ -695,6 +702,37 @@ mod tests {
             error.contains("component=checkpoint_sparse_batch"),
             "{error}"
         );
+        assert!(shard.exists());
+    }
+
+    #[test]
+    fn resume_applies_the_decode_budget_and_preserves_the_checkpoint_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("counts");
+        let metadata = Metadata::test_metadata();
+        let mut store = Checkpoint::create(&root, metadata.clone()).unwrap();
+        let layers = [
+            ("spliced".into(), Array2::ones((2, 100))),
+            ("unspliced".into(), Array2::ones((2, 100))),
+            ("ambiguous".into(), Array2::ones((2, 100))),
+        ]
+        .into();
+        let keys: Vec<_> = (0..100).map(|cell| format!("|c{cell}")).collect();
+        store.commit_batch(0, 1234, &layers, &keys).unwrap();
+        let shard = root.join(&store.manifest.batches[0].file);
+        drop(store);
+
+        let error = Checkpoint::resume_with_budget(&root, &metadata, || 80 * 1024)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("component=checkpoint_sparse_batch"),
+            "{error}"
+        );
+        let reopened = Checkpoint::open(&root).unwrap();
+        assert_eq!(reopened.manifest.batches.len(), 1);
+        assert_eq!(reopened.manifest.sources[0].offset, 1234);
         assert!(shard.exists());
     }
 

@@ -592,7 +592,11 @@ fn run_inner_with_options(
         .or_else(|| counting.checkpoint_dir.clone())
         .unwrap_or_else(|| Path::new(&outputfolder).join(format!("{sampleid}.counts")));
     let mut checkpoint = if counting.resume_from.is_some() {
-        Checkpoint::resume(&root, &metadata)?
+        Checkpoint::resume_with_budget(&root, &metadata, || {
+            resource_budget
+                .current_safe_capacity_bytes()
+                .min(requested_count_bytes)
+        })?
     } else {
         Checkpoint::create(&root, metadata)?
     };

@@ -92,6 +92,29 @@ fn adaptive_fixture(dir: &Path) -> (String, String) {
     (bam, gtf)
 }
 
+fn evidence_budget_fixture(dir: &Path) -> (String, String) {
+    let gtf = dir.join("evidence.gtf");
+    std::fs::write(
+        &gtf,
+        concat!(
+            "chr1\ttest\texon\t100\t199\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"Gene1\"; exon_number \"1\";\n",
+            "chr1\ttest\texon\t300\t399\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"Gene1\"; exon_number \"2\";\n",
+        ),
+    )
+    .unwrap();
+    let mut sam = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n");
+    for cell in ["a", "b", "c"] {
+        for umi in 0..150 {
+            sam.push_str(&format!(
+                "r{cell}{umi}\t0\tchr1\t120\t255\t30M\t*\t0\t0\t*\t*\tCB:Z:{cell}\tMA:Z:u{umi}\tNH:i:1\tST:Z:S1\n"
+            ));
+        }
+    }
+    let bam = dir.join("evidence.bam");
+    write_bam(&bam, &sam);
+    (bam.to_string_lossy().into(), gtf.to_string_lossy().into())
+}
+
 fn oversized_group_fixture(dir: &Path) -> (String, String) {
     let (bam, gtf) = fixture(dir);
     let mut sam = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n");
@@ -380,6 +403,103 @@ fn adaptive_budget_shrinks_between_raw_barcodes_without_changing_counts() {
 }
 
 #[test]
+fn evidence_over_budget_retries_whole_barcode_groups_and_resumes_at_the_next_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bam, gtf) = evidence_budget_fixture(dir.path());
+    let mut complete = counter(&gtf, &bam, "Default");
+    let mut complete_groups = Vec::new();
+    let mut complete_counts = HashMap::new();
+    complete
+        .count_stream_with_budget(
+            &bam,
+            false,
+            100,
+            0,
+            1024 * 1024,
+            || 1024 * 1024,
+            None,
+            |layers, keys, _| {
+                assert_eq!(keys.len(), 1);
+                complete_groups.push(keys.clone());
+                for (layer, array) in layers {
+                    complete_counts.insert((layer, keys[0].clone()), array.column(0).to_vec());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        complete_groups,
+        vec![
+            vec!["|a".to_string()],
+            vec!["|b".to_string()],
+            vec!["|c".to_string()]
+        ]
+    );
+    for barcode in ["|a", "|b", "|c"] {
+        assert_eq!(complete_counts[&("spliced".into(), barcode.into())], [150]);
+        assert_eq!(complete_counts[&("unspliced".into(), barcode.into())], [0]);
+        assert_eq!(complete_counts[&("ambiguous".into(), barcode.into())], [0]);
+    }
+
+    let mut first = counter(&gtf, &bam, "Default");
+    let mut observed = HashMap::new();
+    let mut resume_offset = None;
+    let interruption = first.count_stream_with_budget(
+        &bam,
+        false,
+        100,
+        0,
+        1024 * 1024,
+        || 1024 * 1024,
+        None,
+        |layers, keys, next| {
+            assert_eq!(keys.len(), 1);
+            for (layer, array) in layers {
+                observed.insert((layer, keys[0].clone()), array.column(0).to_vec());
+            }
+            resume_offset = Some(next);
+            anyhow::bail!("simulated interruption after first committed barcode")
+        },
+    );
+    assert!(interruption
+        .unwrap_err()
+        .to_string()
+        .contains("simulated interruption"));
+    let resume_offset = resume_offset.expect("first barcode should be emitted");
+
+    let mut resumed = counter(&gtf, &bam, "Default");
+    resumed
+        .count_stream_with_budget(
+            &bam,
+            false,
+            1,
+            resume_offset,
+            1024 * 1024,
+            || 1024 * 1024,
+            None,
+            |layers, keys, _| {
+                for (layer, array) in layers {
+                    for (column, key) in keys.iter().enumerate() {
+                        assert!(observed
+                            .insert((layer.clone(), key.clone()), array.column(column).to_vec())
+                            .is_none());
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    assert_eq!(observed.len(), 9);
+    for barcode in ["|a", "|b", "|c"] {
+        assert_eq!(observed[&("spliced".into(), barcode.into())], [150]);
+        assert_eq!(observed[&("unspliced".into(), barcode.into())], [0]);
+        assert_eq!(observed[&("ambiguous".into(), barcode.into())], [0]);
+    }
+}
+
+#[test]
 fn oversized_raw_barcode_fails_without_emitting_a_partial_group() {
     let dir = tempfile::tempdir().unwrap();
     let (bam, gtf) = oversized_group_fixture(dir.path());
@@ -522,7 +642,7 @@ fn cli_checkpoint_resume_and_output_only_without_inputs() {
         args: crate::commands::run::RunArgs,
     }
     let dir = tempfile::tempdir().unwrap();
-    let (bam, gtf) = fixture(dir.path());
+    let (bam, gtf) = evidence_budget_fixture(dir.path());
     let whitelist = dir.path().join("barcodes.txt");
     std::fs::write(&whitelist, "a\nb\nc\n").unwrap();
     let folder = dir.path().join("out");
@@ -546,6 +666,8 @@ fn cli_checkpoint_resume_and_output_only_without_inputs() {
         "--samtools-threads",
         "1",
         "--cell-batch-size",
+        "100",
+        "--count-memory-mb",
         "1",
         "--telemetry-jsonl",
         telemetry.to_str().unwrap(),
@@ -574,6 +696,19 @@ fn cli_checkpoint_resume_and_output_only_without_inputs() {
     let original = crate::count_checkpoint::Checkpoint::open(&root).unwrap();
     assert!(original.manifest.complete());
     assert_eq!(original.manifest.rows().unwrap(), 3);
+    assert_eq!(original.manifest.batches.len(), 3);
+    let spliced = original
+        .manifest
+        .metadata
+        .layers
+        .iter()
+        .position(|layer| layer == "spliced")
+        .unwrap();
+    for batch_index in 0..3 {
+        let batch = original.read_batch(batch_index).unwrap();
+        assert_eq!(batch.keys, [format!("S1|{}", ["a", "b", "c"][batch_index])]);
+        assert_eq!(batch.layers[spliced][0], [(0, 150)]);
+    }
     let n_batches = original.manifest.batches.len();
     let mut resume = args;
     resume.extend(["--resume-from", root.to_str().unwrap()]);
