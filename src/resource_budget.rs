@@ -119,6 +119,14 @@ impl ResourceBudget {
             .saturating_mul(1024);
         self.snapshot(baseline).limit_mb(requested_mb)
     }
+
+    pub(crate) fn current_safe_capacity_bytes(&self) -> usize {
+        let baseline = crate::telemetry::process_memory_kib()
+            .0
+            .unwrap_or_default()
+            .saturating_mul(1024);
+        usize::try_from(self.snapshot(baseline).safe_batch_capacity_bytes).unwrap_or(usize::MAX)
+    }
 }
 
 impl ResourceSnapshot {

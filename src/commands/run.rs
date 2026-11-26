@@ -639,16 +639,7 @@ fn run_inner_with_options(
                     counting.cell_batch_size,
                     offset,
                     requested_count_bytes,
-                    || {
-                        let baseline = crate::telemetry::process_memory_kib()
-                            .0
-                            .unwrap_or_default()
-                            .saturating_mul(1024);
-                        usize::try_from(
-                            resource_budget.snapshot(baseline).safe_batch_capacity_bytes,
-                        )
-                        .unwrap_or(usize::MAX)
-                    },
+                    || resource_budget.current_safe_capacity_bytes(),
                     Some(&mut progress),
                     |layers, keys, next| {
                         checkpoint.commit_batch(source, next, &layers, &keys)?;
@@ -669,14 +660,7 @@ fn run_inner_with_options(
                 counting.cell_batch_size,
                 offset,
                 requested_count_bytes,
-                || {
-                    let baseline = crate::telemetry::process_memory_kib()
-                        .0
-                        .unwrap_or_default()
-                        .saturating_mul(1024);
-                    usize::try_from(resource_budget.snapshot(baseline).safe_batch_capacity_bytes)
-                        .unwrap_or(usize::MAX)
-                },
+                || resource_budget.current_safe_capacity_bytes(),
                 None,
                 |layers, keys, next| {
                     checkpoint.commit_batch(source, next, &layers, &keys)?;
@@ -697,11 +681,24 @@ fn run_inner_with_options(
     telemetry_phase(telemetry, "counting", &mut phase_started)?;
     // Annotation and barcode buffers are not needed by checkpoint-backed export.
     drop(exincounter);
-    crate::commands::write_output::export(
+    let output_baseline = crate::telemetry::process_memory_kib()
+        .0
+        .unwrap_or_default()
+        .saturating_mul(1024);
+    let output_snapshot = resource_budget.snapshot(output_baseline);
+    telemetry_best_effort(telemetry, |telemetry| {
+        telemetry.resource_budget(
+            "output",
+            &output_snapshot,
+            output_snapshot.safe_batch_capacity_bytes,
+        )
+    });
+    crate::commands::write_output::export_with_budget(
         &checkpoint,
         Path::new(&outputfolder),
         &sampleid,
         output_format,
+        || resource_budget.current_safe_capacity_bytes(),
     )?;
     telemetry_phase(telemetry, "output", &mut phase_started)?;
 
