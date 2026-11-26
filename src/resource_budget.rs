@@ -28,10 +28,15 @@ pub(crate) struct ResourceBudget {
 }
 
 pub(crate) struct ResourceSnapshot {
+    #[cfg(any(feature = "bam", test))]
     pub(crate) source: &'static str,
+    #[cfg(any(feature = "bam", test))]
     pub(crate) allocation_ceiling_bytes: u64,
+    #[cfg(feature = "bam")]
     pub(crate) reserve_bytes: u64,
+    #[cfg(feature = "bam")]
     pub(crate) phase_baseline_rss_bytes: u64,
+    #[cfg(any(feature = "bam", test))]
     pub(crate) current_usage_bytes: u64,
     pub(crate) safe_batch_capacity_bytes: u64,
 }
@@ -112,6 +117,7 @@ impl ResourceBudget {
         select_snapshot(&candidates, host_available, phase_baseline_rss_bytes)
     }
 
+    #[cfg(feature = "bam")]
     pub(crate) fn sort_limit_mb(&self, requested_mb: usize) -> usize {
         let baseline = crate::telemetry::process_memory_kib()
             .0
@@ -130,6 +136,7 @@ impl ResourceBudget {
 }
 
 impl ResourceSnapshot {
+    #[cfg(feature = "bam")]
     pub(crate) fn limit_mb(&self, requested_mb: usize) -> usize {
         capped_memory_mb(requested_mb, self.safe_batch_capacity_bytes)
     }
@@ -261,10 +268,15 @@ fn snapshot_for(
 ) -> ResourceSnapshot {
     let reserve_bytes = reserve_bytes(allocation_ceiling_bytes);
     ResourceSnapshot {
+        #[cfg(any(feature = "bam", test))]
         source,
+        #[cfg(any(feature = "bam", test))]
         allocation_ceiling_bytes,
+        #[cfg(feature = "bam")]
         reserve_bytes,
+        #[cfg(feature = "bam")]
         phase_baseline_rss_bytes,
+        #[cfg(any(feature = "bam", test))]
         current_usage_bytes,
         safe_batch_capacity_bytes: safe_capacity_bytes(
             allocation_ceiling_bytes,
@@ -285,6 +297,7 @@ fn safe_capacity_bytes(allocation_ceiling_bytes: u64, current_usage_bytes: u64) 
         .saturating_sub(reserve_bytes(allocation_ceiling_bytes))
 }
 
+#[cfg(any(feature = "bam", test))]
 fn capped_memory_mb(requested_mb: usize, safe_capacity_bytes: u64) -> usize {
     requested_mb.min(usize::try_from(safe_capacity_bytes / MIB).unwrap_or(usize::MAX))
 }
