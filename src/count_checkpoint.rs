@@ -446,6 +446,24 @@ impl Checkpoint {
         self.commit_batch_inner(source, offset, layers, keys, Some(diagnostics))
     }
 
+    #[cfg_attr(not(feature = "bam"), allow(dead_code))]
+    pub(crate) fn commit_batch_parts_with_diagnostics(
+        &mut self,
+        source: usize,
+        offset: u64,
+        parts: &[(DenseLayers, Vec<String>)],
+        diagnostics: &DiagnosticsDelta,
+    ) -> Result<()> {
+        if let [(layers, keys)] = parts {
+            return self.commit_batch_with_diagnostics(source, offset, layers, keys, diagnostics);
+        }
+        let part_refs: Vec<_> = parts
+            .iter()
+            .map(|(layers, keys)| (layers, keys.as_slice()))
+            .collect();
+        self.commit_batch_parts_inner(source, offset, &part_refs, Some(diagnostics))
+    }
+
     fn commit_batch_inner(
         &mut self,
         source: usize,
@@ -454,37 +472,67 @@ impl Checkpoint {
         keys: &[String],
         diagnostics: Option<&DiagnosticsDelta>,
     ) -> Result<()> {
+        self.commit_batch_parts_inner(source, offset, &[(layers, keys)], diagnostics)
+    }
+
+    fn commit_batch_parts_inner(
+        &mut self,
+        source: usize,
+        offset: u64,
+        parts: &[(&DenseLayers, &[String])],
+        diagnostics: Option<&DiagnosticsDelta>,
+    ) -> Result<()> {
         ensure!(self._lock.is_some(), "checkpoint opened read-only");
         ensure!(
             source < self.manifest.sources.len() && !self.manifest.sources[source].complete,
             "invalid counting source"
         );
         let meta = &self.manifest.metadata;
+        ensure!(!parts.is_empty(), "count batch has no partitions");
         ensure!(
-            layers.len() == meta.layers.len() && keys.len() <= 100_000,
+            parts
+                .iter()
+                .all(|(layers, _)| layers.len() == meta.layers.len()),
             "invalid batch shape"
         );
+        let rows = parts.iter().try_fold(0usize, |rows, (_, keys)| {
+            rows.checked_add(keys.len())
+                .context("batch row count overflow")
+        })?;
+        ensure!(rows <= 100_000, "invalid batch shape");
         let mut size = 16u64;
-        for key in keys {
-            ensure!(key.len() <= 1_048_576, "cell identity too long");
-            size += 8 + key.len() as u64;
+        for (_, keys) in parts {
+            for key in *keys {
+                ensure!(key.len() <= 1_048_576, "cell identity too long");
+                size = size
+                    .checked_add(8 + key.len() as u64)
+                    .context("shard size overflow")?;
+            }
         }
         let mut nnz = vec![];
         let mut totals = vec![];
         for name in &meta.layers {
-            let arr = layers.get(name).context("missing counting layer")?;
-            ensure!(
-                arr.dim() == (meta.genes.len(), keys.len()),
-                "count dimensions differ from metadata"
-            );
-            let n = arr.iter().filter(|&&v| v != 0).count() as u64;
-            nnz.push(n);
-            totals.push(arr.iter().try_fold(0u64, |s, &v| {
-                s.checked_add(v as u64).context("layer total overflow")
-            })?);
-            size = size
-                .checked_add(keys.len() as u64 * 8 + n * 8)
-                .context("shard size overflow")?;
+            let mut layer_nnz = 0u64;
+            let mut layer_total = 0u64;
+            for (layers, keys) in parts {
+                let arr = layers.get(name).context("missing counting layer")?;
+                ensure!(
+                    arr.dim() == (meta.genes.len(), keys.len()),
+                    "count dimensions differ from metadata"
+                );
+                let n = arr.iter().filter(|&&v| v != 0).count() as u64;
+                layer_nnz = layer_nnz.checked_add(n).context("layer nnz overflow")?;
+                layer_total = arr.iter().try_fold(layer_total, |sum, &value| {
+                    sum.checked_add(value as u64)
+                        .context("layer total overflow")
+                })?;
+                size = size
+                    .checked_add((keys.len() as u64) * 8)
+                    .and_then(|size| size.checked_add(n.checked_mul(8)?))
+                    .context("shard size overflow")?;
+            }
+            nnz.push(layer_nnz);
+            totals.push(layer_total);
         }
         ensure!(
             size <= MAX_SHARD_BYTES,
@@ -506,23 +554,27 @@ impl Checkpoint {
             Compression::new(2),
         );
         w.write_all(b"VRSCOUNT")?;
-        put_u64(&mut w, keys.len() as u64)?;
-        for key in keys {
-            put_u64(&mut w, key.len() as u64)?;
-            w.write_all(key.as_bytes())?;
+        put_u64(&mut w, rows as u64)?;
+        for (_, keys) in parts {
+            for key in *keys {
+                put_u64(&mut w, key.len() as u64)?;
+                w.write_all(key.as_bytes())?;
+            }
         }
         for name in &meta.layers {
-            let arr = &layers[name];
-            for c in 0..keys.len() {
-                put_u64(
-                    &mut w,
-                    arr.column(c).iter().filter(|&&v| v != 0).count() as u64,
-                )?;
-                for g in 0..arr.nrows() {
-                    let v = arr[(g, c)];
-                    if v != 0 {
-                        w.write_all(&(g as u32).to_le_bytes())?;
-                        w.write_all(&v.to_le_bytes())?;
+            for (layers, keys) in parts {
+                let arr = &layers[name];
+                for c in 0..keys.len() {
+                    put_u64(
+                        &mut w,
+                        arr.column(c).iter().filter(|&&v| v != 0).count() as u64,
+                    )?;
+                    for g in 0..arr.nrows() {
+                        let v = arr[(g, c)];
+                        if v != 0 {
+                            w.write_all(&(g as u32).to_le_bytes())?;
+                            w.write_all(&v.to_le_bytes())?;
+                        }
                     }
                 }
             }
@@ -549,7 +601,7 @@ impl Checkpoint {
         }
         self.manifest.batches.push(BatchInfo {
             file,
-            rows: keys.len(),
+            rows,
             nnz,
             totals,
         });

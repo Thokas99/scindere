@@ -81,3 +81,45 @@ bytes and the checkpoint diagnostics ledger was 2,252 bytes. The peak-memory
 change was below 1 MiB. This workload exercises one very high-multiplicity UMI,
 not many-cell/many-sample aggregation, and is not representative production
 data. Performance and memory gates on representative BAMs remain open.
+
+## Memory-aware barcode counting: 100,000 synthetic reads
+
+Measured on 2026-11-30 with Linux 7.0.0-44-generic, an AMD Ryzen AI 7 450 and
+Rust 1.99.0. The release fixture contained 100,000 reads, 1,000 barcode groups,
+100 unique UMIs per group, and one annotated gene. Each output run generated
+H5AD and Loom, used a 1,000-barcode batch and a 512 MiB count estimate, and
+reused the same completed BAM sort. Five fresh processes were measured per
+configuration. Every run reconciled to 100,000 matrix counts.
+
+| Configuration | Count phase median | Process wall median | Peak RSS median | Diagnostics JSON |
+|---|---:|---:|---:|---:|
+| Pre-parallel diagnostics binary (`ed95a5e`) | 0.160 s | 0.202 s | 103,472 KiB | 5,584 bytes |
+| Parallel implementation, 1 worker | 0.163 s | 0.202 s | 103,748 KiB | 5,584 bytes |
+| Parallel implementation, 4 workers | 0.098 s | 0.152 s | 103,888 KiB | 5,584 bytes |
+
+The one-worker count phase was 1.8% slower than the pre-parallel binary. Four
+workers reduced the count phase by 38.7% and process wall time by 24.8%, with a
+416 KiB peak-RSS increase over baseline. The count-phase throughput changed
+from about 625,000 to 1,020,000 reads per second. Results are specific to this
+small, single-gene synthetic workload; they do not establish production
+performance or whole-job memory use. Representative BAM and constrained-memory
+validation remain open.
+
+The raw five-run measurements are available in
+[`parallel-counting-100000.json`](results/parallel-counting-100000.json).
+
+### Reproduce
+
+Build the fixture generator and current binary, then generate one dataset:
+
+```sh
+cargo build --locked --release --all-features --bin scindere --example compact_evidence_bench
+target/release/examples/compact_evidence_bench generate-cells /tmp/parallel.bam /tmp/genes.gtf 100000 1000
+```
+
+Run each measurement in a fresh output directory with
+[`scripts/benchmark_quantification.py`](../../scripts/benchmark_quantification.py).
+Use `--count-threads 1` or `--count-threads 4` for the modified binary. For the
+baseline, build Scindere at `ed95a5e` and omit `--count-threads`. Keep all other
+options and fixture files the same; the JSON file records the exact common
+settings and raw measurements.

@@ -108,18 +108,25 @@ impl FeatureIndex {
 
     /// Returns true if all segments are MATCH_INSIDE some interval.
     pub fn has_ivls_enclosing(&mut self, read: &Read) -> bool {
+        let mut cursor = self.iidx;
+        let result = self.has_ivls_enclosing_with_cursor(&mut cursor, read);
+        self.iidx = cursor;
+        result
+    }
+
+    pub(crate) fn has_ivls_enclosing_with_cursor(&self, cursor: &mut usize, read: &Read) -> bool {
         if self.ivls.is_empty() {
             return false;
         }
 
         // Advance iidx past intervals that end before the read starts
-        while self.last_interval_not_reached() && self.ivls[self.iidx].ends_upstream_of(read) {
-            self.iidx += 1;
+        while *cursor < self.maxiidx && self.ivls[*cursor].ends_upstream_of(read) {
+            *cursor += 1;
         }
 
         for segment in &read.segments {
             let mut segment_matchtype: u8 = 0;
-            let mut i = self.iidx;
+            let mut i = *cursor;
             while i < self.maxiidx && self.ivls[i].doesnt_start_after(*segment) {
                 let mut matchtype: u8 = 0;
                 if self.ivls[i].contains(*segment, MIN_FLANK) {
@@ -228,17 +235,28 @@ impl FeatureIndex {
         &mut self,
         read: &Read,
     ) -> Vec<CompactSegmentMatch> {
+        let mut cursor = self.iidx;
+        let result = self.find_overlapping_ivls_compact_with_cursor(&mut cursor, read);
+        self.iidx = cursor;
+        result
+    }
+
+    pub(crate) fn find_overlapping_ivls_compact_with_cursor(
+        &self,
+        cursor: &mut usize,
+        read: &Read,
+    ) -> Vec<CompactSegmentMatch> {
         let mut mapping_record = Vec::new();
         if self.ivls.is_empty() {
             return mapping_record;
         }
 
-        while self.last_interval_not_reached() && self.ivls[self.iidx].ends_upstream_of(read) {
-            self.iidx += 1;
+        while *cursor < self.maxiidx && self.ivls[*cursor].ends_upstream_of(read) {
+            *cursor += 1;
         }
 
         for segment in read.segments.iter() {
-            let mut i = self.iidx;
+            let mut i = *cursor;
             while i < self.maxiidx && self.ivls[i].doesnt_start_after(*segment) {
                 let seg_len = segment.1 - segment.0;
                 if self.ivls[i].intersects(*segment, MIN_FLANK)

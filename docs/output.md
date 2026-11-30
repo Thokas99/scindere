@@ -30,6 +30,10 @@ version 2 during resume. The Scindere rebrand did not change serialization,
 default paths or count settings, so matching `velocyto-rs-lite` checkpoints
 remain readable.
 
+Parallel barcode workers produce ordered partitions that are written together
+as one existing v2 shard for each committed batch. Worker count is a scheduling
+setting, not part of checkpoint identity, and can change when resuming a run.
+
 Older v2 checkpoints without diagnostic metadata remain readable and resumable.
 Their historical diagnostics are reported as unavailable. A resumed legacy
 checkpoint records only newly counted work and reports partial diagnostics;

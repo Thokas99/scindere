@@ -31,6 +31,9 @@ pub struct CountingOptions {
     /// MiB ceiling for estimated count components (not total job RSS)
     #[arg(long, default_value_t = 512)]
     pub count_memory_mb: usize,
+    /// Number of parallel barcode-counting workers
+    #[arg(long, default_value_t = 1)]
+    pub count_threads: usize,
     /// Append structured phase and progress events to this JSONL file
     #[arg(long, value_name = "PATH")]
     pub telemetry_jsonl: Option<std::path::PathBuf>,
@@ -42,6 +45,7 @@ impl Default for CountingOptions {
             resume_from: None,
             cell_batch_size: 100,
             count_memory_mb: 512,
+            count_threads: 1,
             telemetry_jsonl: None,
         }
     }
@@ -306,7 +310,7 @@ fn run_inner_with_options(
 
     anyhow::ensure!(!bamfile.is_empty(), "at least one BAM is required");
     anyhow::ensure!(
-        counting.cell_batch_size > 0 && counting.count_memory_mb > 0,
+        counting.cell_batch_size > 0 && counting.count_memory_mb > 0 && counting.count_threads > 0,
         "counting limits must be positive"
     );
     let requested_count_bytes = counting
@@ -637,58 +641,60 @@ fn run_inner_with_options(
                     }
                     Ok(())
                 };
-                let tail_diagnostics = exincounter.count_stream_with_diagnostics_with_budget(
+                let tail_diagnostics = exincounter
+                    .count_stream_with_threads_and_diagnostics_with_budget(
+                        bam,
+                        multimap,
+                        counting.cell_batch_size,
+                        offset,
+                        requested_count_bytes,
+                        counting.count_threads,
+                        || resource_budget.current_safe_capacity_bytes(),
+                        Some(&mut progress),
+                        |parts, next, diagnostics| {
+                            checkpoint.commit_batch_parts_with_diagnostics(
+                                source,
+                                next,
+                                &parts,
+                                &diagnostics,
+                            )?;
+                            log::info!(
+                                "Committed count batch {} ({} cells)",
+                                checkpoint.manifest.batches.len(),
+                                parts.iter().map(|(_, keys)| keys.len()).sum::<usize>()
+                            );
+                            Ok(())
+                        },
+                    )?;
+                checkpoint.finish_source_with_diagnostics(source, &tail_diagnostics)?;
+            }
+            checkpoint_commits = commits;
+        } else {
+            let tail_diagnostics = exincounter
+                .count_stream_with_threads_and_diagnostics_with_budget(
                     bam,
                     multimap,
                     counting.cell_batch_size,
                     offset,
                     requested_count_bytes,
+                    counting.count_threads,
                     || resource_budget.current_safe_capacity_bytes(),
-                    Some(&mut progress),
-                    |layers, keys, next, diagnostics| {
-                        checkpoint.commit_batch_with_diagnostics(
+                    None,
+                    |parts, next, diagnostics| {
+                        checkpoint.commit_batch_parts_with_diagnostics(
                             source,
                             next,
-                            &layers,
-                            &keys,
+                            &parts,
                             &diagnostics,
                         )?;
                         log::info!(
                             "Committed count batch {} ({} cells)",
                             checkpoint.manifest.batches.len(),
-                            keys.len()
+                            parts.iter().map(|(_, keys)| keys.len()).sum::<usize>()
                         );
                         Ok(())
                     },
                 )?;
-                checkpoint.finish_source_with_diagnostics(source, &tail_diagnostics)?;
-            }
-            checkpoint_commits = commits;
-        } else {
-            let tail_diagnostics = exincounter.count_stream_with_diagnostics_with_budget(
-                bam,
-                multimap,
-                counting.cell_batch_size,
-                offset,
-                requested_count_bytes,
-                || resource_budget.current_safe_capacity_bytes(),
-                None,
-                |layers, keys, next, diagnostics| {
-                    checkpoint.commit_batch_with_diagnostics(
-                        source,
-                        next,
-                        &layers,
-                        &keys,
-                        &diagnostics,
-                    )?;
-                    log::info!(
-                        "Committed count batch {} ({} cells)",
-                        checkpoint.manifest.batches.len(),
-                        keys.len()
-                    );
-                    Ok(())
-                },
-            )?;
             checkpoint.finish_source_with_diagnostics(source, &tail_diagnostics)?;
         }
         telemetry_best_effort(telemetry, |telemetry| {

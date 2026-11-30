@@ -1,0 +1,156 @@
+{
+  "baseline_revision": "ed95a5e",
+  "workload": {
+    "input_records": 100000,
+    "cells": 1000,
+    "umi_per_cell": 100,
+    "genes": 1,
+    "layers": [
+      "spliced",
+      "unspliced",
+      "ambiguous"
+    ],
+    "output_formats": [
+      "h5ad",
+      "loom"
+    ]
+  },
+  "environment": {
+    "os": "Ubuntu Linux 7.0.0-44-generic, x86_64",
+    "cpu": "AMD Ryzen AI 7 450 w/ Radeon 860M",
+    "rustc": "1.99.0 (b940084d7 2026-09-28)",
+    "build_profile": "release, locked dependencies, all features",
+    "measurement_script": "scripts/benchmark_quantification.py",
+    "repetitions": 5,
+    "sort_cache": "reused for every measured run"
+  },
+  "runs": {
+    "before_parallel": [
+      {
+        "counting_phase_seconds": 0.163319305,
+        "process_wall_seconds": 0.2016888750004,
+        "peak_rss_kib": 103456,
+        "diagnostics_report_bytes": 5584
+      },
+      {
+        "counting_phase_seconds": 0.155879107,
+        "process_wall_seconds": 0.2019877490001818,
+        "peak_rss_kib": 103624,
+        "diagnostics_report_bytes": 5584
+      },
+      {
+        "counting_phase_seconds": 0.160436476,
+        "process_wall_seconds": 0.20185803399908764,
+        "peak_rss_kib": 103376,
+        "diagnostics_report_bytes": 5584
+      },
+      {
+        "counting_phase_seconds": 0.159891749,
+        "process_wall_seconds": 0.2022011119988747,
+        "peak_rss_kib": 103612,
+        "diagnostics_report_bytes": 5584
+      },
+      {
+        "counting_phase_seconds": 0.156586792,
+        "process_wall_seconds": 0.20212292399992293,
+        "peak_rss_kib": 103472,
+        "diagnostics_report_bytes": 5584
+      }
+    ],
+    "modified_threads_1": [
+      {
+        "counting_phase_seconds": 0.165815226,
+        "process_wall_seconds": 0.20209463100036373,
+        "peak_rss_kib": 103864,
+        "diagnostics_report_bytes": 5584
+      },
+      {
+        "counting_phase_seconds": 0.162348965,
+        "process_wall_seconds": 0.2019135290011036,
+        "peak_rss_kib": 103816,
+        "diagnostics_report_bytes": 5584
+      },
+      {
+        "counting_phase_seconds": 0.164512347,
+        "process_wall_seconds": 0.20188830100050836,
+        "peak_rss_kib": 103748,
+        "diagnostics_report_bytes": 5584
+      },
+      {
+        "counting_phase_seconds": 0.16276495,
+        "process_wall_seconds": 0.2019812959988485,
+        "peak_rss_kib": 103608,
+        "diagnostics_report_bytes": 5584
+      },
+      {
+        "counting_phase_seconds": 0.158844251,
+        "process_wall_seconds": 0.20207220799966308,
+        "peak_rss_kib": 103744,
+        "diagnostics_report_bytes": 5584
+      }
+    ],
+    "modified_threads_4": [
+      {
+        "counting_phase_seconds": 0.103691565,
+        "process_wall_seconds": 0.15182814299987513,
+        "peak_rss_kib": 104092,
+        "diagnostics_report_bytes": 5584
+      },
+      {
+        "counting_phase_seconds": 0.096842,
+        "process_wall_seconds": 0.15179104300113977,
+        "peak_rss_kib": 103880,
+        "diagnostics_report_bytes": 5584
+      },
+      {
+        "counting_phase_seconds": 0.094619306,
+        "process_wall_seconds": 0.1518062920004013,
+        "peak_rss_kib": 103888,
+        "diagnostics_report_bytes": 5584
+      },
+      {
+        "counting_phase_seconds": 0.100102082,
+        "process_wall_seconds": 0.1519287120008812,
+        "peak_rss_kib": 103620,
+        "diagnostics_report_bytes": 5584
+      },
+      {
+        "counting_phase_seconds": 0.098005997,
+        "process_wall_seconds": 0.1518724170000496,
+        "peak_rss_kib": 104144,
+        "diagnostics_report_bytes": 5584
+      }
+    ]
+  },
+  "medians": {
+    "before_parallel": {
+      "counting_phase_seconds": 0.159891749,
+      "process_wall_seconds": 0.2019877490001818,
+      "peak_rss_kib": 103472,
+      "diagnostics_report_bytes": 5584
+    },
+    "modified_threads_1": {
+      "counting_phase_seconds": 0.16276495,
+      "process_wall_seconds": 0.2019812959988485,
+      "peak_rss_kib": 103748,
+      "diagnostics_report_bytes": 5584
+    },
+    "modified_threads_4": {
+      "counting_phase_seconds": 0.098005997,
+      "process_wall_seconds": 0.15182814299987513,
+      "peak_rss_kib": 103888,
+      "diagnostics_report_bytes": 5584
+    }
+  },
+  "comparison": {
+    "baseline": "Pre-parallel diagnostics binary built from ed95a5e; one worker, no --count-threads option",
+    "modified": "Parallel-counting working tree based on ed95a5e; --count-threads 1 or 4",
+    "common_options": [
+      "--samtools-threads 1",
+      "--cell-batch-size 1000",
+      "--count-memory-mb 512",
+      "--output-format both"
+    ],
+    "correctness_check": "Every run reported 100000 input records and 100000 total matrix counts."
+  }
+}

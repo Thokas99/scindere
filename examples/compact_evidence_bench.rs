@@ -9,18 +9,33 @@ use std::{collections::HashSet, io::Cursor};
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     ensure!(
-        args.len() == 5,
-        "usage: compact_evidence_bench generate BAM GTF READS | count BAM GTF READS"
+        args.len() == 5 || args.len() == 6,
+        "usage: compact_evidence_bench generate BAM GTF READS | generate-cells BAM GTF READS CELLS | count BAM GTF READS"
     );
     let reads: usize = args[4].parse()?;
     match args[1].as_str() {
-        "generate" => generate(&args[2], &args[3], reads),
-        "count" => count(&args[2], &args[3], reads),
-        _ => anyhow::bail!("mode must be generate or count"),
+        "generate" if args.len() == 5 => generate(&args[2], &args[3], reads),
+        "generate-cells" if args.len() == 6 => {
+            generate_cells(&args[2], &args[3], reads, args[5].parse()?)
+        }
+        "count" if args.len() == 5 => count(&args[2], &args[3], reads),
+        _ => anyhow::bail!("mode and argument count must match the documented usage"),
     }
 }
 
 fn generate(bam: &str, gtf: &str, reads: usize) -> Result<()> {
+    generate_fixture(bam, gtf, reads, None)
+}
+
+fn generate_cells(bam: &str, gtf: &str, reads: usize, cells: usize) -> Result<()> {
+    ensure!(
+        cells > 0 && reads.is_multiple_of(cells) && reads / cells > 80,
+        "READS must divide evenly across CELLS, with more than 80 UMIs per cell"
+    );
+    generate_fixture(bam, gtf, reads, Some(cells))
+}
+
+fn generate_fixture(bam: &str, gtf: &str, reads: usize, cells: Option<usize>) -> Result<()> {
     ensure!(reads > 0, "READS must be positive");
     std::fs::write(
         gtf,
@@ -33,8 +48,15 @@ fn generate(bam: &str, gtf: &str, reads: usize) -> Result<()> {
     use noodles_sam::alignment::io::Write;
     let mut sam = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n");
     for i in 0..reads {
+        let (barcode, umi) = match cells {
+            Some(cells) => (
+                format!("cell{:06}", i / (reads / cells)),
+                format!("u{:06}", i % (reads / cells)),
+            ),
+            None => ("a".into(), "u1".into()),
+        };
         sam.push_str(&format!(
-            "r{i:08}\t0\tchr1\t121\t255\t30M\t*\t0\t0\t*\t*\tCB:Z:a\tMA:Z:u1\tNH:i:1\n"
+            "r{i:08}\t0\tchr1\t121\t255\t30M\t*\t0\t0\t*\t*\tCB:Z:{barcode}\tMA:Z:{umi}\tNH:i:1\n"
         ));
     }
     let mut reader = noodles_sam::io::Reader::new(Cursor::new(sam));

@@ -798,9 +798,8 @@ fn all_classifiers_report_accepted_ambiguous_and_workflow_specific_rejections() 
         ("Discordant10X", None),
         ("SmartSeq2", None),
     ];
-    for (mode, rejection_reason) in modes {
-        let output = dir.path().join(mode);
-        let args = Cli::parse_from([
+    let run = |output: &Path, mode: &str, threads: &str, resume: Option<&Path>| {
+        let mut argv = vec![
             "cmd",
             &bam,
             &gtf,
@@ -821,17 +820,42 @@ fn all_classifiers_report_accepted_ambiguous_and_workflow_specific_rejections() 
             "--samtools-threads",
             "1",
             "--cell-batch-size",
-            "1",
+            "10",
             "--count-memory-mb",
             "4",
-            "--output-format",
-            "both",
-        ]);
-        crate::commands::run::run(args.args).unwrap();
-        let report: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(output.join("sample.diagnostics.json")).unwrap())
-                .unwrap();
+            "--count-threads",
+            threads,
+        ];
+        if let Some(checkpoint) = resume {
+            argv.extend(["--resume-from", checkpoint.to_str().unwrap()]);
+        }
+        argv.extend(["--output-format", "both"]);
+        crate::commands::run::run(Cli::parse_from(argv).args).unwrap();
+    };
+    for (mode, rejection_reason) in modes {
+        let serial_output = dir.path().join(format!("{mode}-serial"));
+        let parallel_output = dir.path().join(format!("{mode}-parallel"));
+        run(&serial_output, mode, "1", None);
+        run(&parallel_output, mode, "2", None);
+        let report: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(serial_output.join("sample.diagnostics.json")).unwrap(),
+        )
+        .unwrap();
+        let parallel_report: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(parallel_output.join("sample.diagnostics.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(report["status"], "complete", "{mode}");
+        assert_eq!(parallel_report, report, "thread-count report drift: {mode}");
+        if mode == "Default" {
+            let checkpoint = parallel_output.join("sample.counts");
+            run(&parallel_output, mode, "1", Some(&checkpoint));
+            let resumed_report: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(parallel_output.join("sample.diagnostics.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(resumed_report, parallel_report, "parallel resume drift");
+        }
         assert_eq!(report["classification_mode"], mode, "{mode}");
         assert_eq!(report["totals"]["input_records"], 15, "{mode}");
         assert_eq!(
@@ -848,9 +872,13 @@ fn all_classifiers_report_accepted_ambiguous_and_workflow_specific_rejections() 
             ["spliced", "unspliced", "ambiguous"].as_slice()
         };
         for layer in layers {
-            let h5ad_counts = read_h5ad_counts(&output.join("sample.h5ad"), layer);
-            let loom_counts = read_loom_counts(&output.join("sample.loom"), layer);
+            let h5ad_counts = read_h5ad_counts(&serial_output.join("sample.h5ad"), layer);
+            let parallel_h5ad = read_h5ad_counts(&parallel_output.join("sample.h5ad"), layer);
+            let loom_counts = read_loom_counts(&serial_output.join("sample.loom"), layer);
+            let parallel_loom = read_loom_counts(&parallel_output.join("sample.loom"), layer);
             assert_eq!(h5ad_counts, loom_counts, "{mode}/{layer}");
+            assert_eq!(h5ad_counts, parallel_h5ad, "parallel H5AD {mode}/{layer}");
+            assert_eq!(loom_counts, parallel_loom, "parallel Loom {mode}/{layer}");
             let exported_sum: u64 = h5ad_counts
                 .values()
                 .flat_map(|genes| genes.values())
@@ -861,8 +889,54 @@ fn all_classifiers_report_accepted_ambiguous_and_workflow_specific_rejections() 
                 "{mode}/{layer}"
             );
         }
-        let h5ad = hdf5::File::open(output.join("sample.h5ad")).unwrap();
-        let loom = hdf5::File::open(output.join("sample.loom")).unwrap();
+        let serial_checkpoint =
+            crate::count_checkpoint::Checkpoint::open(&serial_output.join("sample.counts"))
+                .unwrap();
+        let parallel_checkpoint =
+            crate::count_checkpoint::Checkpoint::open(&parallel_output.join("sample.counts"))
+                .unwrap();
+        assert_eq!(serial_checkpoint.manifest.version, 2, "{mode}");
+        assert_eq!(parallel_checkpoint.manifest.version, 2, "{mode}");
+        assert_eq!(
+            serial_checkpoint
+                .manifest
+                .sources
+                .iter()
+                .map(|source| (source.offset, source.complete))
+                .collect::<Vec<_>>(),
+            parallel_checkpoint
+                .manifest
+                .sources
+                .iter()
+                .map(|source| (source.offset, source.complete))
+                .collect::<Vec<_>>(),
+            "checkpoint cursor differs by thread count: {mode}"
+        );
+        assert_eq!(
+            serial_checkpoint.manifest.batches.len(),
+            parallel_checkpoint.manifest.batches.len(),
+            "checkpoint batch count differs by thread count: {mode}"
+        );
+        for batch in 0..serial_checkpoint.manifest.batches.len() {
+            let serial = serial_checkpoint.read_batch(batch).unwrap();
+            let parallel = parallel_checkpoint.read_batch(batch).unwrap();
+            assert_eq!(serial.keys, parallel.keys, "checkpoint order: {mode}");
+            assert_eq!(serial.layers, parallel.layers, "checkpoint counts: {mode}");
+        }
+        let h5ad = hdf5::File::open(serial_output.join("sample.h5ad")).unwrap();
+        let parallel_h5ad = hdf5::File::open(parallel_output.join("sample.h5ad")).unwrap();
+        assert_eq!(
+            unique_ids(&h5ad, "obs/_index"),
+            unique_ids(&parallel_h5ad, "obs/_index"),
+            "cell order differs by thread count: {mode}"
+        );
+        let loom = hdf5::File::open(serial_output.join("sample.loom")).unwrap();
+        let parallel_loom = hdf5::File::open(parallel_output.join("sample.loom")).unwrap();
+        assert_eq!(
+            unique_ids(&loom, "col_attrs/CellID"),
+            unique_ids(&parallel_loom, "col_attrs/CellID"),
+            "Loom cell order differs by thread count: {mode}"
+        );
         for (file, path) in [
             (&h5ad, "uns/scindere/diagnostics_status"),
             (&loom, "attrs/scindere_diagnostics_status"),

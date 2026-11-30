@@ -14,11 +14,12 @@ This page tracks implemented work, remaining work and the evidence required to c
 - **Evidence:** A 200,000-read synthetic case showed no measurable RSS change; see the [benchmark results](docs/benchmarks/index.md).
 - **Remaining:** Measure on representative BAMs and under constrained cgroups; test large barcode groups and exact resumed output.
 
-## 3. Memory-aware parallel barcode counting — Planned
+## 3. Memory-aware parallel barcode counting — Partial
 
-- **Current state:** Barcode counting is sequential. Sorting and inherited numerical routines may use Rayon; the count loop has no worker scheduler or backpressure.
-- **Next:** Schedule complete barcode groups against a shared memory budget and commit results in deterministic order.
-- **Validation:** Compare exact counts, order, offsets and resume behavior across logic modes, worker counts and interruptions; verify bounded in-flight memory.
+- **Implemented:** The generic `run` command accepts `--count-threads` (default 1). Complete raw-barcode groups are partitioned deterministically; workers share immutable annotation intervals and use local cursors, diagnostics and dense scratch. The remaining estimated molecule-evidence budget is divided among workers. Results are committed in input order into one unchanged checkpoint-v2 shard per flush, and thread count is not part of checkpoint identity.
+- **Evidence:** Synthetic regressions compare serial and two-worker diagnostics, checkpoint cursors, cell order and exact H5AD/Loom counts across all eight logic modes. A completed parallel checkpoint resumes with a different worker count without changing its diagnostics report.
+- **Remaining:** Measure throughput and memory on a large multi-cell synthetic workload and representative BAMs; inject interruption during parallel counting/checkpoint publication and verify deterministic recovery. The count-component estimate does not capture all thread stacks or transient overlap vectors.
+- **Validation:** The roadmap item remains Partial until large-workload memory/performance and interrupted-run recovery gates pass.
 
 ## 4. Complete preprocessing and counting recovery — Partial
 

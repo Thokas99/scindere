@@ -34,6 +34,10 @@ process RSS. Resource snapshots also adjust sorting, counting and checkpoint
 export to Slurm, cgroup or host memory capacity. Annotation and runtime overhead
 remain outside the counting estimate.
 
+The generic `run` command also accepts `--count-threads` to classify complete
+barcode groups in parallel. It defaults to one worker and shares the configured
+counting-memory estimate across workers.
+
 ## Installation
 
 Requires Rust 1.89 or newer and HDF5 development libraries (plus `pkg-config` on

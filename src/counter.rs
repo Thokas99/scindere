@@ -30,6 +30,8 @@ use noodles_bam as bam;
 use noodles_bam::Record;
 #[cfg(feature = "bam")]
 use noodles_sam::alignment::record::cigar::op::Kind;
+#[cfg(feature = "bam")]
+use rayon::prelude::*;
 
 pub struct ExInCounter {
     pub sampleid: String,
@@ -135,6 +137,51 @@ impl BatchMemory {
         );
         Ok(())
     }
+}
+
+#[cfg(feature = "bam")]
+#[derive(Default)]
+struct IndexCursors<'a> {
+    features: HashMap<&'a str, usize>,
+    masks: HashMap<&'a str, usize>,
+}
+
+#[cfg(feature = "bam")]
+impl<'a> IndexCursors<'a> {
+    fn feature(&mut self, key: &'a str) -> &mut usize {
+        self.features.entry(key).or_default()
+    }
+
+    fn mask(&mut self, key: &'a str) -> &mut usize {
+        self.masks.entry(key).or_default()
+    }
+}
+
+#[cfg(feature = "bam")]
+fn has_enclosing_mask<'a>(
+    indexes: &'a HashMap<String, FeatureIndex>,
+    cursors: &mut IndexCursors<'a>,
+    key: &str,
+    read: &Read,
+) -> bool {
+    let Some((index_key, index)) = indexes.get_key_value(key) else {
+        return false;
+    };
+    index.has_ivls_enclosing_with_cursor(cursors.mask(index_key), read)
+}
+
+#[cfg(feature = "bam")]
+fn find_feature_overlaps<'a>(
+    indexes: &'a HashMap<String, FeatureIndex>,
+    cursors: &mut IndexCursors<'a>,
+    key: &str,
+    read: &Read,
+) -> Vec<CompactSegmentMatch> {
+    let Some((index_key, index)) = indexes.get_key_value(key) else {
+        return Vec::new();
+    };
+    // shortcut: overlap evidence is charged after materialization, bounding the transient to one mapping per worker; upgrade to a preflight visitor if this limit changes.
+    index.find_overlapping_ivls_compact_with_cursor(cursors.feature(index_key), read)
 }
 
 #[cfg(feature = "bam")]
@@ -1392,10 +1439,59 @@ impl ExInCounter {
             DiagnosticsDelta,
         ) -> anyhow::Result<()>,
     ) -> anyhow::Result<DiagnosticsDelta> {
+        self.count_stream_with_threads_and_diagnostics_with_budget(
+            bamfile,
+            multimap,
+            cell_batch_size,
+            start_offset,
+            requested_limit_bytes,
+            1,
+            budget_bytes,
+            progress,
+            |mut parts, offset, diagnostics| {
+                anyhow::ensure!(
+                    parts.len() == 1,
+                    "serial counting returned multiple partitions"
+                );
+                let (layers, keys) = parts.pop().expect("one count partition");
+                emit(layers, keys, offset, diagnostics)
+            },
+        )
+    }
+
+    #[cfg(feature = "bam")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn count_stream_with_threads_and_diagnostics_with_budget(
+        &mut self,
+        bamfile: &str,
+        multimap: bool,
+        cell_batch_size: usize,
+        start_offset: u64,
+        requested_limit_bytes: usize,
+        count_threads: usize,
+        mut budget_bytes: impl FnMut() -> usize,
+        mut progress: Option<&mut dyn FnMut(CountProgress) -> anyhow::Result<()>>,
+        mut emit: impl FnMut(
+            Vec<(crate::count_checkpoint::DenseLayers, Vec<String>)>,
+            u64,
+            DiagnosticsDelta,
+        ) -> anyhow::Result<()>,
+    ) -> anyhow::Result<DiagnosticsDelta> {
         anyhow::ensure!(
-            cell_batch_size > 0 && requested_limit_bytes > 0,
+            cell_batch_size > 0 && requested_limit_bytes > 0 && count_threads > 0,
             "counting limits must be positive"
         );
+        let pool_threads = count_threads.min(cell_batch_size);
+        let counting_pool = if pool_threads > 1 {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(pool_threads)
+                    .build()
+                    .context("creating barcode counting thread pool")?,
+            )
+        } else {
+            None
+        };
         // Reuse or build feature_indexes; reset scanning positions
         if self.feature_indexes.is_empty() {
             self.build_feature_indexes();
@@ -1438,9 +1534,10 @@ impl ExInCounter {
         // read of a barcode (across all samples) lands in one batch, so a single
         // (sample, barcode) cell is never split across batches — which would
         // corrupt UMI deduplication.
-        let mut cell_batch: HashSet<String> = HashSet::new();
+        let mut cell_batch: HashMap<String, usize> = HashMap::new();
         let mut cell_batch_bcs: HashSet<String> = HashSet::new();
         let mut cell_batch_order: Vec<String> = Vec::new();
+        let mut cell_batch_group_cell_counts: Vec<usize> = Vec::new();
         let mut cell_batch_end_offsets: Vec<u64> = Vec::new();
         let mut cell_batch_diagnostics: Vec<DiagnosticsDelta> = Vec::new();
         let mut reads_to_count: Vec<Read> = Vec::new();
@@ -1720,7 +1817,7 @@ impl ExInCounter {
             let mut projected_memory = batch_memory;
             let next_read_bytes = r_opt.as_ref().map(estimated_read_bytes).unwrap_or(0);
             if let Some(read) = &r_opt {
-                let new_cell = !cell_batch.contains(next_cell_key.as_ref().unwrap());
+                let new_cell = !cell_batch.contains_key(next_cell_key.as_ref().unwrap());
                 let new_raw_barcode = !cell_batch_bcs.contains(&read.bc);
                 projected_memory.cell_key_bytes =
                     projected_memory
@@ -1800,33 +1897,38 @@ impl ExInCounter {
                     reads_to_count.len()
                 );
 
-                let mut batch_diagnostics = DiagnosticsDelta::default();
-                for group in &cell_batch_diagnostics {
-                    batch_diagnostics.merge(group)?;
-                }
+                let mut indexed_cells: Vec<_> = cell_batch
+                    .drain()
+                    .map(|(cell, index)| (index, cell))
+                    .collect();
+                indexed_cells.sort_unstable_by_key(|(index, _)| *index);
+                let cell_order: Vec<_> = indexed_cells
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (observed, cell))| {
+                        anyhow::ensure!(
+                            index == observed,
+                            "cell insertion order is not contiguous"
+                        );
+                        Ok(cell)
+                    })
+                    .collect::<anyhow::Result<_>>()?;
 
-                match self.count_cell_batch_inner(
-                    &cell_batch,
+                match self.count_cell_batch_partitions(
+                    counting_pool.as_ref(),
+                    &cell_batch_order,
+                    &cell_batch_group_cell_counts,
+                    &cell_order,
                     &mut reads_to_count,
                     flush_memory,
-                    &mut batch_diagnostics,
+                    &cell_batch_diagnostics,
                 ) {
-                    Ok((mut dict_layer_columns, mut list_bcs)) => {
+                    Ok((parts, batch_diagnostics)) => {
                         if !self.filter_mode {
                             warn!("The barcode selection mode is off, no cell events will be identified by <80 counts");
                         }
-                        self.filter_output_cells(
-                            &mut dict_layer_columns,
-                            &mut list_bcs,
-                            &mut batch_diagnostics,
-                        )?;
-                        let emitted_cells = list_bcs.len();
-                        emit(
-                            dict_layer_columns,
-                            list_bcs,
-                            next_record_offset,
-                            std::mem::take(&mut batch_diagnostics),
-                        )?;
+                        let emitted_cells = parts.iter().map(|(_, cells)| cells.len()).sum();
+                        emit(parts, next_record_offset, batch_diagnostics)?;
                         completed_barcodes =
                             completed_barcodes.saturating_add(batch_raw_barcodes as u64);
                         completed_cells = completed_cells.saturating_add(emitted_cells as u64);
@@ -1876,6 +1978,7 @@ impl ExInCounter {
                 cell_batch.clear();
                 cell_batch_bcs.clear();
                 cell_batch_order.clear();
+                cell_batch_group_cell_counts.clear();
                 cell_batch_end_offsets.clear();
                 cell_batch_diagnostics.clear();
                 batch_memory = BatchMemory::new(requested_limit_bytes, effective_limit);
@@ -1891,7 +1994,7 @@ impl ExInCounter {
             match r_opt {
                 Some(r) => {
                     let cell_key = next_cell_key.take().unwrap();
-                    let new_cell = !cell_batch.contains(&cell_key);
+                    let new_cell = !cell_batch.contains_key(&cell_key);
                     if new_cell {
                         batch_memory.cell_key_bytes =
                             batch_memory
@@ -1922,6 +2025,7 @@ impl ExInCounter {
                     batch_memory.check("read_buffer")?;
                     if cell_batch_bcs.insert(r.bc.clone()) {
                         cell_batch_order.push(r.bc.clone());
+                        cell_batch_group_cell_counts.push(0);
                         cell_batch_end_offsets.push(0);
                         cell_batch_diagnostics.push(DiagnosticsDelta::default());
                         if pending_diagnostics.has_observations() {
@@ -1939,7 +2043,13 @@ impl ExInCounter {
                         .last_mut()
                         .context("missing diagnostics for raw barcode")?
                         .usable_alignment(Some(sample))?;
-                    cell_batch.insert(cell_key);
+                    if new_cell {
+                        cell_batch.insert(cell_key, cell_batch.len());
+                        let group_cells = cell_batch_group_cell_counts
+                            .last_mut()
+                            .context("missing cell count for raw barcode")?;
+                        *group_cells = group_cells.saturating_add(1);
+                    }
                     reads_to_count.push(r);
                 }
                 None => break,
@@ -2032,6 +2142,195 @@ impl ExInCounter {
 
     #[cfg(feature = "bam")]
     #[allow(clippy::too_many_arguments)]
+    fn count_cell_batch_partitions(
+        &self,
+        thread_pool: Option<&rayon::ThreadPool>,
+        barcode_order: &[String],
+        group_cell_counts: &[usize],
+        cell_order: &[String],
+        reads: &mut [Read],
+        memory: BatchMemory,
+        group_diagnostics: &[DiagnosticsDelta],
+    ) -> anyhow::Result<(
+        Vec<(crate::count_checkpoint::DenseLayers, Vec<String>)>,
+        DiagnosticsDelta,
+    )> {
+        anyhow::ensure!(
+            barcode_order.len() == group_cell_counts.len()
+                && barcode_order.len() == group_diagnostics.len(),
+            "raw-barcode partition metadata mismatch"
+        );
+
+        let mut groups = Vec::with_capacity(barcode_order.len());
+        let (mut read_start, mut cell_start) = (0usize, 0usize);
+        for (index, barcode) in barcode_order.iter().enumerate() {
+            let start = read_start;
+            while read_start < reads.len() && reads[read_start].bc == *barcode {
+                read_start += 1;
+            }
+            anyhow::ensure!(
+                start < read_start,
+                "missing reads for raw barcode {barcode:?}"
+            );
+            let cell_end = cell_start.saturating_add(group_cell_counts[index]);
+            groups.push((start, read_start, cell_start, cell_end));
+            cell_start = cell_end;
+        }
+        anyhow::ensure!(
+            read_start == reads.len() && cell_start == cell_order.len(),
+            "raw-barcode groups differ from buffered reads or cell keys"
+        );
+
+        let worker_count = barcode_order.len().min(
+            thread_pool
+                .map(rayon::ThreadPool::current_num_threads)
+                .unwrap_or(1),
+        );
+        anyhow::ensure!(worker_count > 0, "cannot count an empty barcode batch");
+
+        let mut tasks = Vec::with_capacity(worker_count);
+        let mut group_start = 0usize;
+        let mut remaining_reads = reads.len();
+        for worker in 0..worker_count {
+            let workers_left = worker_count - worker;
+            let max_end = groups.len() - (workers_left - 1);
+            let target_reads = remaining_reads.div_ceil(workers_left);
+            let mut group_end = group_start;
+            let mut partition_reads = 0usize;
+            while group_end < max_end
+                && (group_end == group_start || partition_reads < target_reads)
+            {
+                partition_reads =
+                    partition_reads.saturating_add(groups[group_end].1 - groups[group_end].0);
+                group_end += 1;
+            }
+            let read_range = (groups[group_start].0, groups[group_end - 1].1);
+            let cell_range = (groups[group_start].2, groups[group_end - 1].3);
+            let cells = &cell_order[cell_range.0..cell_range.1];
+            let cell_key_bytes = cells
+                .iter()
+                .fold(0usize, |sum, key| {
+                    sum.saturating_add(estimated_cell_key_bytes(key.len()))
+                })
+                .saturating_add(barcode_order[group_start..group_end].iter().fold(
+                    0usize,
+                    |sum, barcode| {
+                        sum.saturating_add(
+                            estimated_cell_key_bytes(barcode.len()).saturating_mul(2),
+                        )
+                    },
+                ));
+            let checkpoint_overhead = 64 * 1024usize
+                + self
+                    .logic
+                    .layers()
+                    .len()
+                    .saturating_mul(2 * std::mem::size_of::<u64>());
+            let checkpoint_bytes = cell_key_bytes
+                .saturating_add(cells.len().saturating_mul(std::mem::size_of::<String>()))
+                .saturating_add(checkpoint_overhead / worker_count)
+                .saturating_add(usize::from(worker < checkpoint_overhead % worker_count));
+            let mut diagnostics = DiagnosticsDelta::default();
+            for group in &group_diagnostics[group_start..group_end] {
+                diagnostics.merge(group)?;
+            }
+            let worker_memory = BatchMemory {
+                requested_limit: memory.requested_limit,
+                effective_limit: 0,
+                read_bytes: 0,
+                evidence_bytes: 0,
+                dense_bytes: estimated_dense_bytes(
+                    self.geneid2ix.len(),
+                    cells.len(),
+                    self.logic.layers().len(),
+                ),
+                cell_key_bytes,
+                checkpoint_bytes,
+            };
+            tasks.push((read_range, cell_range, worker_memory, diagnostics));
+            remaining_reads = remaining_reads.saturating_sub(partition_reads);
+            group_start = group_end;
+        }
+
+        let fixed_bytes = tasks
+            .iter()
+            .fold(memory.read_bytes, |sum, (_, _, worker, _)| {
+                sum.saturating_add(worker.dense_bytes)
+                    .saturating_add(worker.cell_key_bytes)
+                    .saturating_add(worker.checkpoint_bytes)
+            });
+        anyhow::ensure!(
+            fixed_bytes <= memory.effective_limit,
+            "count memory budget exceeded: component=parallel_partition_buffers estimated_bytes={fixed_bytes} effective_limit_bytes={}; checkpoints retained",
+            memory.effective_limit
+        );
+        let evidence_per_worker = (memory.effective_limit - fixed_bytes) / worker_count;
+        for (_, _, worker, _) in &mut tasks {
+            worker.effective_limit = worker
+                .dense_bytes
+                .saturating_add(worker.cell_key_bytes)
+                .saturating_add(worker.checkpoint_bytes)
+                .saturating_add(evidence_per_worker);
+        }
+
+        let mut read_chunks = Vec::with_capacity(worker_count);
+        let mut remaining = &mut reads[..];
+        for (read_range, _, _, _) in &tasks {
+            let length = read_range.1 - read_range.0;
+            let (chunk, tail) = remaining.split_at_mut(length);
+            read_chunks.push(chunk);
+            remaining = tail;
+        }
+        anyhow::ensure!(remaining.is_empty(), "parallel read partition mismatch");
+
+        let count_partition = |reads: &mut [Read],
+                               task: (
+            (usize, usize),
+            (usize, usize),
+            BatchMemory,
+            DiagnosticsDelta,
+        )|
+         -> anyhow::Result<(
+            crate::count_checkpoint::DenseLayers,
+            Vec<String>,
+            DiagnosticsDelta,
+        )> {
+            let (_, cell_range, memory, mut diagnostics) = task;
+            let (mut layers, mut cells) = self.count_cell_batch_inner(
+                &cell_order[cell_range.0..cell_range.1],
+                reads,
+                memory,
+                &mut diagnostics,
+            )?;
+            self.filter_output_cells(&mut layers, &mut cells, &mut diagnostics)?;
+            Ok((layers, cells, diagnostics))
+        };
+        let outputs: Vec<_> = match thread_pool {
+            Some(pool) => pool.install(|| {
+                read_chunks
+                    .into_par_iter()
+                    .zip(tasks.into_par_iter())
+                    .map(|(reads, task)| count_partition(reads, task))
+                    .collect::<anyhow::Result<Vec<_>>>()
+            })?,
+            None => read_chunks
+                .into_iter()
+                .zip(tasks)
+                .map(|(reads, task)| count_partition(reads, task))
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        };
+
+        let mut diagnostics = DiagnosticsDelta::default();
+        let mut parts = Vec::with_capacity(outputs.len());
+        for (layers, cells, worker_diagnostics) in outputs {
+            diagnostics.merge(&worker_diagnostics)?;
+            parts.push((layers, cells));
+        }
+        Ok((parts, diagnostics))
+    }
+
+    #[cfg(feature = "bam")]
+    #[allow(clippy::too_many_arguments)]
     fn count_raw_barcode_groups(
         &mut self,
         barcode_order: &[String],
@@ -2045,8 +2344,7 @@ impl ExInCounter {
         count_started: Instant,
         progress: &mut Option<&mut dyn FnMut(CountProgress) -> anyhow::Result<()>>,
         emit: &mut impl FnMut(
-            crate::count_checkpoint::DenseLayers,
-            Vec<String>,
+            Vec<(crate::count_checkpoint::DenseLayers, Vec<String>)>,
             u64,
             DiagnosticsDelta,
         ) -> anyhow::Result<()>,
@@ -2096,10 +2394,20 @@ impl ExInCounter {
             for index in self.mask_indexes.values_mut() {
                 index.reset();
             }
-            let cells: HashSet<_> = reads[start..end]
-                .iter()
-                .map(|read| format!("{}|{}", read.sample, read.bc))
+            let mut cell_indices = HashMap::new();
+            for read in &reads[start..end] {
+                let cell = format!("{}|{}", read.sample, read.bc);
+                if !cell_indices.contains_key(&cell) {
+                    let index = cell_indices.len();
+                    cell_indices.insert(cell, index);
+                }
+            }
+            let mut indexed_cells: Vec<_> = cell_indices
+                .drain()
+                .map(|(cell, index)| (index, cell))
                 .collect();
+            indexed_cells.sort_unstable_by_key(|(index, _)| *index);
+            let cells: Vec<_> = indexed_cells.into_iter().map(|(_, cell)| cell).collect();
             let mut group_memory = memory;
             group_memory.read_bytes = batch_read_bytes;
             group_memory.evidence_bytes = 0;
@@ -2125,7 +2433,11 @@ impl ExInCounter {
             self.filter_output_cells(&mut layers, &mut output_cells, diagnostics)?;
             let emitted_cells = output_cells.len();
             let cursor = end_offsets[order];
-            emit(layers, output_cells, cursor, std::mem::take(diagnostics))?;
+            emit(
+                vec![(layers, output_cells)],
+                cursor,
+                std::mem::take(diagnostics),
+            )?;
             *completed_barcodes = completed_barcodes.saturating_add(1);
             *completed_cells = completed_cells.saturating_add(emitted_cells as u64);
             if let Some(callback) = progress.as_mut() {
@@ -2150,46 +2462,51 @@ impl ExInCounter {
     /// Dispatch to stranded / non_stranded batch counting.
     #[cfg(feature = "bam")]
     fn count_cell_batch_inner(
-        &mut self,
-        cell_batch: &HashSet<String>,
+        &self,
+        cell_order: &[String],
         reads_to_count: &mut [Read],
         memory: BatchMemory,
         diagnostics: &mut DiagnosticsDelta,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
+        let mut cursors = IndexCursors::default();
         if self.logic.stranded() {
             if self.logic.accept_discordant() {
                 self.count_cell_batch_stranded_discordant_inner(
-                    cell_batch,
+                    cell_order,
                     reads_to_count,
                     memory,
                     diagnostics,
+                    &mut cursors,
                 )
             } else {
                 self.count_cell_batch_stranded_inner(
-                    cell_batch,
+                    cell_order,
                     reads_to_count,
                     memory,
                     diagnostics,
+                    &mut cursors,
                 )
             }
         } else {
             self.count_cell_batch_non_stranded_inner(
-                cell_batch,
+                cell_order,
                 reads_to_count,
                 memory,
                 diagnostics,
+                &mut cursors,
             )
         }
     }
 
     /// Python: _count_cell_batch_stranded
     #[cfg(feature = "bam")]
-    fn count_cell_batch_stranded_inner(
-        &mut self,
-        cell_batch: &HashSet<String>,
+    fn count_cell_batch_stranded_inner<'a>(
+        &'a self,
+        cell_order: &[String],
         reads_to_count: &mut [Read],
         mut memory: BatchMemory,
         diagnostics: &mut DiagnosticsDelta,
+        cursors: &mut IndexCursors<'a>,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
         reads_to_count.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -2204,11 +2521,7 @@ impl ExInCounter {
                 r.sample.as_str()
             };
             let cs_key = format!("{}{}", r.chrom, r.strand);
-            let mask_enclosed = self
-                .mask_indexes
-                .get_mut(&cs_key)
-                .map(|iim| iim.has_ivls_enclosing(r))
-                .unwrap_or(false);
+            let mask_enclosed = has_enclosing_mask(&self.mask_indexes, cursors, &cs_key, r);
             if mask_enclosed {
                 repeats_reads_count += 1;
                 diagnostics.alignment_filtered(Some(sample), AlignmentFilter::RepeatMasked)?;
@@ -2220,11 +2533,7 @@ impl ExInCounter {
                     .alignment_filtered(Some(sample), AlignmentFilter::AnnotationIndexMissing)?;
                 continue;
             }
-            let mappings_record = self
-                .feature_indexes
-                .get_mut(&cs_key)
-                .map(|ii| ii.find_overlapping_ivls_compact(r))
-                .unwrap_or_default();
+            let mappings_record = find_feature_overlaps(&self.feature_indexes, cursors, &cs_key, r);
             charge_compact_mapping(&mappings_record, &mut memory)?;
             if !mappings_record.is_empty() {
                 diagnostics.mapped_alignment(Some(sample))?;
@@ -2254,17 +2563,18 @@ impl ExInCounter {
             "batch: {repeats_reads_count} repeat-masked, {no_key_count} no-key, \
                 {no_overlap_count} no-overlap, {mapped_count} mapped"
         );
-        self.finalize_batch(cell_batch, molitems, memory, diagnostics)
+        self.finalize_batch(cell_order, molitems, memory, diagnostics)
     }
 
     /// Python: _count_cell_batch_stranded_discordant
     #[cfg(feature = "bam")]
-    fn count_cell_batch_stranded_discordant_inner(
-        &mut self,
-        cell_batch: &HashSet<String>,
+    fn count_cell_batch_stranded_discordant_inner<'a>(
+        &'a self,
+        cell_order: &[String],
         reads_to_count: &mut [Read],
         mut memory: BatchMemory,
         diagnostics: &mut DiagnosticsDelta,
+        cursors: &mut IndexCursors<'a>,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
         reads_to_count.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -2277,31 +2587,17 @@ impl ExInCounter {
             };
             let cs_key = format!("{}{}", r.chrom, r.strand);
             let cs_rev_key = format!("{}{}", r.chrom, reverse_strand(r.strand));
-            let mask_enclosed = self
-                .mask_indexes
-                .get_mut(&cs_key)
-                .map(|iim| iim.has_ivls_enclosing(r))
-                .unwrap_or(false);
+            let mask_enclosed = has_enclosing_mask(&self.mask_indexes, cursors, &cs_key, r);
             let mappings_record = if mask_enclosed {
                 repeats_reads_count += 1;
-                let rev_mask = self
-                    .mask_indexes
-                    .get_mut(&cs_rev_key)
-                    .map(|iimr| iimr.has_ivls_enclosing(r))
-                    .unwrap_or(false);
+                let rev_mask = has_enclosing_mask(&self.mask_indexes, cursors, &cs_rev_key, r);
                 if rev_mask {
                     diagnostics.alignment_filtered(Some(sample), AlignmentFilter::RepeatMasked)?;
                     continue;
                 }
-                self.feature_indexes
-                    .get_mut(&cs_rev_key)
-                    .map(|iir| iir.find_overlapping_ivls_compact(r))
-                    .unwrap_or_default()
+                find_feature_overlaps(&self.feature_indexes, cursors, &cs_rev_key, r)
             } else {
-                self.feature_indexes
-                    .get_mut(&cs_key)
-                    .map(|ii| ii.find_overlapping_ivls_compact(r))
-                    .unwrap_or_default()
+                find_feature_overlaps(&self.feature_indexes, cursors, &cs_key, r)
             };
             charge_compact_mapping(&mappings_record, &mut memory)?;
             if mappings_record.is_empty() {
@@ -2329,17 +2625,18 @@ impl ExInCounter {
             }
         }
         debug!("{repeats_reads_count} reads not considered because fully enclosed in repeat masked regions");
-        self.finalize_batch(cell_batch, molitems, memory, diagnostics)
+        self.finalize_batch(cell_order, molitems, memory, diagnostics)
     }
 
     /// Python: _count_cell_batch_non_stranded
     #[cfg(feature = "bam")]
-    fn count_cell_batch_non_stranded_inner(
-        &mut self,
-        cell_batch: &HashSet<String>,
+    fn count_cell_batch_non_stranded_inner<'a>(
+        &'a self,
+        cell_order: &[String],
         reads_to_count: &mut [Read],
         mut memory: BatchMemory,
         diagnostics: &mut DiagnosticsDelta,
+        cursors: &mut IndexCursors<'a>,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
         reads_to_count.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -2352,26 +2649,14 @@ impl ExInCounter {
             };
             let cs_key = format!("{}{}", r.chrom, r.strand);
             let cs_rev_key = format!("{}{}", r.chrom, reverse_strand(r.strand));
-            let mask_fwd = self
-                .mask_indexes
-                .get_mut(&cs_key)
-                .map(|iim| iim.has_ivls_enclosing(r))
-                .unwrap_or(false);
-            let mask_rev = self
-                .mask_indexes
-                .get_mut(&cs_rev_key)
-                .map(|iimr| iimr.has_ivls_enclosing(r))
-                .unwrap_or(false);
+            let mask_fwd = has_enclosing_mask(&self.mask_indexes, cursors, &cs_key, r);
+            let mask_rev = has_enclosing_mask(&self.mask_indexes, cursors, &cs_rev_key, r);
             if mask_fwd || mask_rev {
                 repeats_reads_count += 1;
                 diagnostics.alignment_filtered(Some(sample), AlignmentFilter::RepeatMasked)?;
                 continue;
             }
-            let mappings_record = self
-                .feature_indexes
-                .get_mut(&cs_key)
-                .map(|ii| ii.find_overlapping_ivls_compact(r))
-                .unwrap_or_default();
+            let mappings_record = find_feature_overlaps(&self.feature_indexes, cursors, &cs_key, r);
             charge_compact_mapping(&mappings_record, &mut memory)?;
             let has_forward_mapping = !mappings_record.is_empty();
             if !mappings_record.is_empty() {
@@ -2381,11 +2666,8 @@ impl ExInCounter {
                     .or_default()
                     .add_mapping(mappings_record);
             }
-            let mappings_record_r = self
-                .feature_indexes
-                .get_mut(&cs_rev_key)
-                .map(|iir| iir.find_overlapping_ivls_compact(r))
-                .unwrap_or_default();
+            let mappings_record_r =
+                find_feature_overlaps(&self.feature_indexes, cursors, &cs_rev_key, r);
             charge_compact_mapping(&mappings_record_r, &mut memory)?;
             let has_mapping = has_forward_mapping || !mappings_record_r.is_empty();
             if !has_mapping {
@@ -2411,23 +2693,21 @@ impl ExInCounter {
             }
         }
         debug!("{repeats_reads_count} reads in repeat masked regions");
-        self.finalize_batch(cell_batch, molitems, memory, diagnostics)
+        self.finalize_batch(cell_order, molitems, memory, diagnostics)
     }
 
     /// Shared finalization: run logic.count for each molitem, return layer columns.
     #[cfg(feature = "bam")]
     fn finalize_batch(
         &self,
-        cell_batch: &HashSet<String>,
+        cell_order: &[String],
         molitems: HashMap<String, CompactMolitem>,
         mut memory: BatchMemory,
         diagnostics: &mut DiagnosticsDelta,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let n_genes = self.geneid2ix.len();
-        let n_cells = cell_batch.len();
+        let n_cells = cell_order.len();
         memory.dense_bytes = estimated_dense_bytes(n_genes, n_cells, self.logic.layers().len());
-        memory.checkpoint_bytes =
-            estimated_checkpoint_bytes(memory.cell_key_bytes, n_cells, self.logic.layers().len());
         memory.check("dense_scratch_checkpoint_conversion")?;
         let mut dict_layers_columns: HashMap<String, ndarray::Array2<u32>> = HashMap::new();
         for layer_name in self.logic.layers() {
@@ -2436,7 +2716,7 @@ impl ExInCounter {
                 ndarray::Array2::zeros((n_genes, n_cells)),
             );
         }
-        let bc2idx: HashMap<String, usize> = cell_batch
+        let bc2idx: HashMap<String, usize> = cell_order
             .iter()
             .cloned()
             .enumerate()
