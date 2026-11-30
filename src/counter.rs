@@ -1,6 +1,7 @@
 //! Translated from velocyto/counter.py
 //! Core BAM counting pipeline. pysam → noodles (pure Rust, behind "bam" feature).
 
+use anyhow::Context;
 use log::{debug, warn};
 use rand::Rng;
 use regex::Regex;
@@ -10,6 +11,10 @@ use std::io::BufRead;
 use std::time::Instant;
 
 use crate::constants::{LONGEST_INTRON_ALLOWED, PATCH_INDELS, PLACEHOLDER_UMI_LEN};
+use crate::diagnostics::{
+    AlignmentFilter, ClassificationOutcome, ClassificationRejection, CountLayer, DiagnosticsDelta,
+    InputFilter,
+};
 use crate::feature::Feature;
 use crate::gene_info::GeneInfo;
 use crate::indexes::FeatureIndex;
@@ -1347,14 +1352,46 @@ impl ExInCounter {
         cell_batch_size: usize,
         start_offset: u64,
         requested_limit_bytes: usize,
-        mut budget_bytes: impl FnMut() -> usize,
-        mut progress: Option<&mut dyn FnMut(CountProgress) -> anyhow::Result<()>>,
+        budget_bytes: impl FnMut() -> usize,
+        progress: Option<&mut dyn FnMut(CountProgress) -> anyhow::Result<()>>,
         mut emit: impl FnMut(
             crate::count_checkpoint::DenseLayers,
             Vec<String>,
             u64,
         ) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        self.count_stream_with_diagnostics_with_budget(
+            bamfile,
+            multimap,
+            cell_batch_size,
+            start_offset,
+            requested_limit_bytes,
+            budget_bytes,
+            progress,
+            |layers, keys, offset, _diagnostics| emit(layers, keys, offset),
+        )
+        .map(|_| ())
+    }
+
+    /// Count and attach bounded scientific accounting to each committed cursor.
+    #[cfg(feature = "bam")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn count_stream_with_diagnostics_with_budget(
+        &mut self,
+        bamfile: &str,
+        multimap: bool,
+        cell_batch_size: usize,
+        start_offset: u64,
+        requested_limit_bytes: usize,
+        mut budget_bytes: impl FnMut() -> usize,
+        mut progress: Option<&mut dyn FnMut(CountProgress) -> anyhow::Result<()>>,
+        mut emit: impl FnMut(
+            crate::count_checkpoint::DenseLayers,
+            Vec<String>,
+            u64,
+            DiagnosticsDelta,
+        ) -> anyhow::Result<()>,
+    ) -> anyhow::Result<DiagnosticsDelta> {
         anyhow::ensure!(
             cell_batch_size > 0 && requested_limit_bytes > 0,
             "counting limits must be positive"
@@ -1405,7 +1442,9 @@ impl ExInCounter {
         let mut cell_batch_bcs: HashSet<String> = HashSet::new();
         let mut cell_batch_order: Vec<String> = Vec::new();
         let mut cell_batch_end_offsets: Vec<u64> = Vec::new();
+        let mut cell_batch_diagnostics: Vec<DiagnosticsDelta> = Vec::new();
         let mut reads_to_count: Vec<Read> = Vec::new();
+        let mut pending_diagnostics = DiagnosticsDelta::default();
         let mut nth = 0usize;
         let mut no_sample_tag_count = 0usize;
         let mut records_processed = 0u64;
@@ -1472,6 +1511,9 @@ impl ExInCounter {
                         Err(e) => return Err(anyhow::anyhow!("BAM read error: {e}")),
                     }
                     if rec.flags().is_unmapped() {
+                        let sample = diagnostics_sample(self, &rec);
+                        pending_diagnostics
+                            .input_filtered(sample.as_deref(), InputFilter::Unmapped)?;
                         continue;
                     }
                     if !multimap
@@ -1483,6 +1525,9 @@ impl ExInCounter {
                             .unwrap_or(1)
                             != 1
                     {
+                        let sample = diagnostics_sample(self, &rec);
+                        pending_diagnostics
+                            .input_filtered(sample.as_deref(), InputFilter::MultimappingDisabled)?;
                         continue;
                     }
                     let bc_res = if self.onefilepercell {
@@ -1499,10 +1544,18 @@ impl ExInCounter {
                         (Ok(b), Ok(u)) => (b, u),
                         (Err(e1), _) => {
                             debug!("bc_err: {e1}");
+                            let sample = diagnostics_sample(self, &rec);
+                            pending_diagnostics.input_filtered(
+                                sample.as_deref(),
+                                InputFilter::InvalidCellBarcode,
+                            )?;
                             continue;
                         }
                         (_, Err(e2)) => {
                             debug!("umi_err: {e2}");
+                            let sample = diagnostics_sample(self, &rec);
+                            pending_diagnostics
+                                .input_filtered(sample.as_deref(), InputFilter::InvalidUmi)?;
                             continue;
                         }
                     };
@@ -1524,6 +1577,8 @@ impl ExInCounter {
                                 Some(aux) => aux_to_string(aux),
                                 None => {
                                     no_sample_tag_count += 1;
+                                    pending_diagnostics
+                                        .input_filtered(None, InputFilter::MissingSampleTag)?;
                                     continue;
                                 }
                             }
@@ -1531,15 +1586,40 @@ impl ExInCounter {
                         None => String::new(),
                     };
                     if self.filter_mode && !self.valid_bcset.contains(&bc) {
+                        let label = if sample.is_empty() {
+                            self.sampleid.as_str()
+                        } else {
+                            sample.as_str()
+                        };
+                        pending_diagnostics
+                            .input_filtered(Some(label), InputFilter::BarcodeNotWhitelisted)?;
                         continue;
                     }
                     let tid = match rec.reference_sequence_id() {
                         Some(Ok(id)) => id,
-                        _ => continue,
+                        _ => {
+                            let label = if sample.is_empty() {
+                                self.sampleid.as_str()
+                            } else {
+                                sample.as_str()
+                            };
+                            pending_diagnostics
+                                .input_filtered(Some(label), InputFilter::MissingReferenceId)?;
+                            continue;
+                        }
                     };
                     let chrom_bytes: &[u8] = match header.reference_sequences().get_index(tid) {
                         Some((name, _)) => name.as_ref(),
-                        None => continue,
+                        None => {
+                            let label = if sample.is_empty() {
+                                self.sampleid.as_str()
+                            } else {
+                                sample.as_str()
+                            };
+                            pending_diagnostics
+                                .input_filtered(Some(label), InputFilter::ReferenceNotInHeader)?;
+                            continue;
+                        }
                     };
                     let chrom = normalize_chrom(std::str::from_utf8(chrom_bytes).unwrap_or(""));
                     let strand = if rec.flags().is_reverse_complemented() {
@@ -1550,7 +1630,18 @@ impl ExInCounter {
                     // noodles alignment_start() is 1-based, matching old htslib `pos() + 1`.
                     let pos = match rec.alignment_start() {
                         Some(Ok(p)) => p.get() as i64,
-                        _ => continue,
+                        _ => {
+                            let label = if sample.is_empty() {
+                                self.sampleid.as_str()
+                            } else {
+                                sample.as_str()
+                            };
+                            pending_diagnostics.input_filtered(
+                                Some(label),
+                                InputFilter::MissingAlignmentPosition,
+                            )?;
+                            continue;
+                        }
                     };
                     let (segments, ref_skipped, clip5, clip3) = Self::parse_cigar_ops(
                         rec.cigar().iter().filter_map(|op| op.ok()).map(|op| {
@@ -1568,6 +1659,13 @@ impl ExInCounter {
                         pos,
                     );
                     if segments.is_empty() {
+                        let label = if sample.is_empty() {
+                            self.sampleid.as_str()
+                        } else {
+                            sample.as_str()
+                        };
+                        pending_diagnostics
+                            .input_filtered(Some(label), InputFilter::EmptyAlignmentSegments)?;
                         continue;
                     }
                     let read_obj = Read::new(
@@ -1584,6 +1682,13 @@ impl ExInCounter {
                     );
                     if read_obj.span() > 3_000_000 {
                         warn!("Trashing read, too long span");
+                        let label = if read_obj.sample.is_empty() {
+                            self.sampleid.as_str()
+                        } else {
+                            read_obj.sample.as_str()
+                        };
+                        pending_diagnostics
+                            .input_filtered(Some(label), InputFilter::AlignmentSpanExceeded)?;
                         continue;
                     }
                     found = Some(read_obj);
@@ -1595,6 +1700,15 @@ impl ExInCounter {
             let raw_barcode_boundary = r_opt
                 .as_ref()
                 .is_none_or(|read| !cell_batch_bcs.contains(&read.bc));
+            if pending_diagnostics.has_observations() {
+                let target = cell_batch_diagnostics.len().checked_sub(1);
+                if let Some(index) = target {
+                    cell_batch_diagnostics[index].merge(&pending_diagnostics)?;
+                    pending_diagnostics = DiagnosticsDelta::default();
+                } else if r_opt.is_none() {
+                    break;
+                }
+            }
             if raw_barcode_boundary {
                 if let Some(end_offset) = cell_batch_end_offsets.last_mut() {
                     *end_offset = next_record_offset;
@@ -1686,14 +1800,33 @@ impl ExInCounter {
                     reads_to_count.len()
                 );
 
-                match self.count_cell_batch_inner(&cell_batch, &mut reads_to_count, flush_memory) {
+                let mut batch_diagnostics = DiagnosticsDelta::default();
+                for group in &cell_batch_diagnostics {
+                    batch_diagnostics.merge(group)?;
+                }
+
+                match self.count_cell_batch_inner(
+                    &cell_batch,
+                    &mut reads_to_count,
+                    flush_memory,
+                    &mut batch_diagnostics,
+                ) {
                     Ok((mut dict_layer_columns, mut list_bcs)) => {
                         if !self.filter_mode {
                             warn!("The barcode selection mode is off, no cell events will be identified by <80 counts");
                         }
-                        self.filter_output_cells(&mut dict_layer_columns, &mut list_bcs);
+                        self.filter_output_cells(
+                            &mut dict_layer_columns,
+                            &mut list_bcs,
+                            &mut batch_diagnostics,
+                        )?;
                         let emitted_cells = list_bcs.len();
-                        emit(dict_layer_columns, list_bcs, next_record_offset)?;
+                        emit(
+                            dict_layer_columns,
+                            list_bcs,
+                            next_record_offset,
+                            std::mem::take(&mut batch_diagnostics),
+                        )?;
                         completed_barcodes =
                             completed_barcodes.saturating_add(batch_raw_barcodes as u64);
                         completed_cells = completed_cells.saturating_add(emitted_cells as u64);
@@ -1735,6 +1868,7 @@ impl ExInCounter {
                             count_started,
                             &mut progress,
                             &mut emit,
+                            &mut cell_batch_diagnostics,
                         )?;
                     }
                     Err(error) => return Err(error),
@@ -1743,6 +1877,7 @@ impl ExInCounter {
                 cell_batch_bcs.clear();
                 cell_batch_order.clear();
                 cell_batch_end_offsets.clear();
+                cell_batch_diagnostics.clear();
                 batch_memory = BatchMemory::new(requested_limit_bytes, effective_limit);
                 reset_read_buffer(&mut reads_to_count, effective_limit);
                 for fi in self.feature_indexes.values_mut() {
@@ -1788,7 +1923,22 @@ impl ExInCounter {
                     if cell_batch_bcs.insert(r.bc.clone()) {
                         cell_batch_order.push(r.bc.clone());
                         cell_batch_end_offsets.push(0);
+                        cell_batch_diagnostics.push(DiagnosticsDelta::default());
+                        if pending_diagnostics.has_observations() {
+                            let last = cell_batch_diagnostics.last_mut().unwrap();
+                            last.merge(&pending_diagnostics)?;
+                            pending_diagnostics = DiagnosticsDelta::default();
+                        }
                     }
+                    let sample = if r.sample.is_empty() {
+                        self.sampleid.as_str()
+                    } else {
+                        r.sample.as_str()
+                    };
+                    cell_batch_diagnostics
+                        .last_mut()
+                        .context("missing diagnostics for raw barcode")?
+                        .usable_alignment(Some(sample))?;
                     cell_batch.insert(cell_key);
                     reads_to_count.push(r);
                 }
@@ -1800,7 +1950,7 @@ impl ExInCounter {
             debug!("{no_sample_tag_count} reads dropped: missing sample tag");
         }
         debug!("Counting done!");
-        Ok(())
+        Ok(pending_diagnostics)
     }
 
     #[cfg(feature = "bam")]
@@ -1808,9 +1958,10 @@ impl ExInCounter {
         &self,
         layers: &mut HashMap<String, ndarray::Array2<u32>>,
         cells: &mut Vec<String>,
-    ) {
+        diagnostics: &mut DiagnosticsDelta,
+    ) -> anyhow::Result<()> {
         if self.filter_mode {
-            return;
+            return Ok(());
         }
         let spliced = layers
             .get("spliced")
@@ -1831,6 +1982,38 @@ impl ExInCounter {
             n_kept,
             cells.len()
         );
+        for (column, keep_cell) in keep.iter().enumerate() {
+            if *keep_cell {
+                continue;
+            }
+            let sample = cells[column]
+                .split_once('|')
+                .map(|(sample, _)| sample)
+                .unwrap_or("");
+            let sample = if sample.is_empty() {
+                self.sampleid.as_str()
+            } else {
+                sample
+            };
+            let mut layer_counts = [0u64; 4];
+            for (name, array) in layers.iter() {
+                let slot = match name.as_str() {
+                    "spliced" => Some(0),
+                    "unspliced" => Some(1),
+                    "ambiguous" => Some(2),
+                    "spanning" => Some(3),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    layer_counts[slot] =
+                        array.column(column).iter().try_fold(0u64, |sum, &value| {
+                            sum.checked_add(u64::from(value))
+                                .context("filtered cell count overflow")
+                        })?;
+                }
+            }
+            diagnostics.cell_filtered(Some(sample), layer_counts)?;
+        }
         *cells = std::mem::take(cells)
             .into_iter()
             .enumerate()
@@ -1844,6 +2027,7 @@ impl ExInCounter {
                 .collect();
             *array = array.select(ndarray::Axis(1), &indices);
         }
+        Ok(())
     }
 
     #[cfg(feature = "bam")]
@@ -1864,7 +2048,9 @@ impl ExInCounter {
             crate::count_checkpoint::DenseLayers,
             Vec<String>,
             u64,
+            DiagnosticsDelta,
         ) -> anyhow::Result<()>,
+        group_diagnostics: &mut [DiagnosticsDelta],
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             barcode_order.len() == end_offsets.len(),
@@ -1927,12 +2113,19 @@ impl ExInCounter {
                 cells.len(),
                 self.logic.layers().len(),
             );
-            let (mut layers, mut output_cells) =
-                self.count_cell_batch_inner(&cells, &mut reads[start..end], group_memory)?;
-            self.filter_output_cells(&mut layers, &mut output_cells);
+            let diagnostics = group_diagnostics
+                .get_mut(order)
+                .context("missing diagnostics for raw barcode retry group")?;
+            let (mut layers, mut output_cells) = self.count_cell_batch_inner(
+                &cells,
+                &mut reads[start..end],
+                group_memory,
+                diagnostics,
+            )?;
+            self.filter_output_cells(&mut layers, &mut output_cells, diagnostics)?;
             let emitted_cells = output_cells.len();
             let cursor = end_offsets[order];
-            emit(layers, output_cells, cursor)?;
+            emit(layers, output_cells, cursor, std::mem::take(diagnostics))?;
             *completed_barcodes = completed_barcodes.saturating_add(1);
             *completed_cells = completed_cells.saturating_add(emitted_cells as u64);
             if let Some(callback) = progress.as_mut() {
@@ -1961,15 +2154,31 @@ impl ExInCounter {
         cell_batch: &HashSet<String>,
         reads_to_count: &mut [Read],
         memory: BatchMemory,
+        diagnostics: &mut DiagnosticsDelta,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         if self.logic.stranded() {
             if self.logic.accept_discordant() {
-                self.count_cell_batch_stranded_discordant_inner(cell_batch, reads_to_count, memory)
+                self.count_cell_batch_stranded_discordant_inner(
+                    cell_batch,
+                    reads_to_count,
+                    memory,
+                    diagnostics,
+                )
             } else {
-                self.count_cell_batch_stranded_inner(cell_batch, reads_to_count, memory)
+                self.count_cell_batch_stranded_inner(
+                    cell_batch,
+                    reads_to_count,
+                    memory,
+                    diagnostics,
+                )
             }
         } else {
-            self.count_cell_batch_non_stranded_inner(cell_batch, reads_to_count, memory)
+            self.count_cell_batch_non_stranded_inner(
+                cell_batch,
+                reads_to_count,
+                memory,
+                diagnostics,
+            )
         }
     }
 
@@ -1980,6 +2189,7 @@ impl ExInCounter {
         cell_batch: &HashSet<String>,
         reads_to_count: &mut [Read],
         mut memory: BatchMemory,
+        diagnostics: &mut DiagnosticsDelta,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
         reads_to_count.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -1988,6 +2198,11 @@ impl ExInCounter {
         let mut no_overlap_count = 0usize;
         let mut mapped_count = 0usize;
         for r in reads_to_count.iter() {
+            let sample = if r.sample.is_empty() {
+                self.sampleid.as_str()
+            } else {
+                r.sample.as_str()
+            };
             let cs_key = format!("{}{}", r.chrom, r.strand);
             let mask_enclosed = self
                 .mask_indexes
@@ -1996,10 +2211,13 @@ impl ExInCounter {
                 .unwrap_or(false);
             if mask_enclosed {
                 repeats_reads_count += 1;
+                diagnostics.alignment_filtered(Some(sample), AlignmentFilter::RepeatMasked)?;
                 continue;
             }
             if !self.feature_indexes.contains_key(&cs_key) {
                 no_key_count += 1;
+                diagnostics
+                    .alignment_filtered(Some(sample), AlignmentFilter::AnnotationIndexMissing)?;
                 continue;
             }
             let mappings_record = self
@@ -2009,6 +2227,7 @@ impl ExInCounter {
                 .unwrap_or_default();
             charge_compact_mapping(&mappings_record, &mut memory)?;
             if !mappings_record.is_empty() {
+                diagnostics.mapped_alignment(Some(sample))?;
                 let bcumi = format!("{}|{}${}", r.sample, r.bc, r.umi);
                 molitems
                     .entry(bcumi)
@@ -2017,6 +2236,7 @@ impl ExInCounter {
                 mapped_count += 1;
             } else {
                 no_overlap_count += 1;
+                diagnostics.alignment_filtered(Some(sample), AlignmentFilter::NoFeatureOverlap)?;
             }
         }
         if no_key_count > 0 {
@@ -2034,7 +2254,7 @@ impl ExInCounter {
             "batch: {repeats_reads_count} repeat-masked, {no_key_count} no-key, \
                 {no_overlap_count} no-overlap, {mapped_count} mapped"
         );
-        self.finalize_batch(cell_batch, molitems, memory)
+        self.finalize_batch(cell_batch, molitems, memory, diagnostics)
     }
 
     /// Python: _count_cell_batch_stranded_discordant
@@ -2044,11 +2264,17 @@ impl ExInCounter {
         cell_batch: &HashSet<String>,
         reads_to_count: &mut [Read],
         mut memory: BatchMemory,
+        diagnostics: &mut DiagnosticsDelta,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
         reads_to_count.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let mut repeats_reads_count = 0usize;
         for r in reads_to_count.iter() {
+            let sample = if r.sample.is_empty() {
+                self.sampleid.as_str()
+            } else {
+                r.sample.as_str()
+            };
             let cs_key = format!("{}{}", r.chrom, r.strand);
             let cs_rev_key = format!("{}{}", r.chrom, reverse_strand(r.strand));
             let mask_enclosed = self
@@ -2064,6 +2290,7 @@ impl ExInCounter {
                     .map(|iimr| iimr.has_ivls_enclosing(r))
                     .unwrap_or(false);
                 if rev_mask {
+                    diagnostics.alignment_filtered(Some(sample), AlignmentFilter::RepeatMasked)?;
                     continue;
                 }
                 self.feature_indexes
@@ -2077,6 +2304,22 @@ impl ExInCounter {
                     .unwrap_or_default()
             };
             charge_compact_mapping(&mappings_record, &mut memory)?;
+            if mappings_record.is_empty() {
+                if mask_enclosed {
+                    diagnostics.alignment_filtered(Some(sample), AlignmentFilter::RepeatMasked)?;
+                } else {
+                    diagnostics.alignment_filtered(
+                        Some(sample),
+                        if !self.feature_indexes.contains_key(&cs_key) {
+                            AlignmentFilter::AnnotationIndexMissing
+                        } else {
+                            AlignmentFilter::NoFeatureOverlap
+                        },
+                    )?;
+                }
+            } else {
+                diagnostics.mapped_alignment(Some(sample))?;
+            }
             if !mappings_record.is_empty() {
                 let bcumi = format!("{}|{}${}", r.sample, r.bc, r.umi);
                 molitems
@@ -2086,7 +2329,7 @@ impl ExInCounter {
             }
         }
         debug!("{repeats_reads_count} reads not considered because fully enclosed in repeat masked regions");
-        self.finalize_batch(cell_batch, molitems, memory)
+        self.finalize_batch(cell_batch, molitems, memory, diagnostics)
     }
 
     /// Python: _count_cell_batch_non_stranded
@@ -2096,11 +2339,17 @@ impl ExInCounter {
         cell_batch: &HashSet<String>,
         reads_to_count: &mut [Read],
         mut memory: BatchMemory,
+        diagnostics: &mut DiagnosticsDelta,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
         reads_to_count.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let mut repeats_reads_count = 0usize;
         for r in reads_to_count.iter() {
+            let sample = if r.sample.is_empty() {
+                self.sampleid.as_str()
+            } else {
+                r.sample.as_str()
+            };
             let cs_key = format!("{}{}", r.chrom, r.strand);
             let cs_rev_key = format!("{}{}", r.chrom, reverse_strand(r.strand));
             let mask_fwd = self
@@ -2115,6 +2364,7 @@ impl ExInCounter {
                 .unwrap_or(false);
             if mask_fwd || mask_rev {
                 repeats_reads_count += 1;
+                diagnostics.alignment_filtered(Some(sample), AlignmentFilter::RepeatMasked)?;
                 continue;
             }
             let mappings_record = self
@@ -2123,6 +2373,7 @@ impl ExInCounter {
                 .map(|ii| ii.find_overlapping_ivls_compact(r))
                 .unwrap_or_default();
             charge_compact_mapping(&mappings_record, &mut memory)?;
+            let has_forward_mapping = !mappings_record.is_empty();
             if !mappings_record.is_empty() {
                 let bcumi = format!("{}|{}${}", r.sample, r.bc, r.umi);
                 molitems
@@ -2136,6 +2387,21 @@ impl ExInCounter {
                 .map(|iir| iir.find_overlapping_ivls_compact(r))
                 .unwrap_or_default();
             charge_compact_mapping(&mappings_record_r, &mut memory)?;
+            let has_mapping = has_forward_mapping || !mappings_record_r.is_empty();
+            if !has_mapping {
+                let has_index = self.feature_indexes.contains_key(&cs_key)
+                    || self.feature_indexes.contains_key(&cs_rev_key);
+                diagnostics.alignment_filtered(
+                    Some(sample),
+                    if has_index {
+                        AlignmentFilter::NoFeatureOverlap
+                    } else {
+                        AlignmentFilter::AnnotationIndexMissing
+                    },
+                )?;
+            } else {
+                diagnostics.mapped_alignment(Some(sample))?;
+            }
             if !mappings_record_r.is_empty() {
                 let bcumi = format!("{}|{}${}", r.sample, r.bc, r.umi);
                 molitems
@@ -2145,7 +2411,7 @@ impl ExInCounter {
             }
         }
         debug!("{repeats_reads_count} reads in repeat masked regions");
-        self.finalize_batch(cell_batch, molitems, memory)
+        self.finalize_batch(cell_batch, molitems, memory, diagnostics)
     }
 
     /// Shared finalization: run logic.count for each molitem, return layer columns.
@@ -2155,6 +2421,7 @@ impl ExInCounter {
         cell_batch: &HashSet<String>,
         molitems: HashMap<String, CompactMolitem>,
         mut memory: BatchMemory,
+        diagnostics: &mut DiagnosticsDelta,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let n_genes = self.geneid2ix.len();
         let n_cells = cell_batch.len();
@@ -2182,21 +2449,44 @@ impl ExInCounter {
         let n_molitems = molitems.len();
         for (bcumi, molitem) in molitems {
             let bc = bcumi.split('$').next().unwrap_or("");
+            let sample = bc.split_once('|').map(|(sample, _)| sample).unwrap_or("");
+            let sample = if sample.is_empty() {
+                self.sampleid.as_str()
+            } else {
+                sample
+            };
+            diagnostics.candidate_molecule(Some(sample))?;
             if let Some(&bcidx) = bc2idx.get(bc) {
                 let molitem = molitem.materialize();
-                let rcode = self.logic.count(
+                let mut observed = None;
+                let rcode = self.logic.count_with_diagnostics(
                     &molitem,
                     bcidx,
                     &mut dict_layers_columns,
                     &self.geneid2ix,
                     &self.tms_flat,
+                    &mut observed,
                 );
+                let outcome = match observed {
+                    Some((name, true)) => CountLayer::from_name(name)
+                        .map(ClassificationOutcome::Accepted)
+                        .unwrap_or(ClassificationOutcome::Unobserved),
+                    Some((name, false)) => ClassificationRejection::from_name(name)
+                        .map(ClassificationOutcome::Rejected)
+                        .unwrap_or(ClassificationOutcome::Unobserved),
+                    None => ClassificationOutcome::Unobserved,
+                };
+                diagnostics.classification(Some(sample), outcome)?;
                 match rcode {
                     Some(0) => ok += 1,
                     _ => failures += 1,
                 }
             } else {
                 skipped_bc += 1;
+                diagnostics.classification(
+                    Some(sample),
+                    ClassificationOutcome::Rejected(ClassificationRejection::CellIdentityMissing),
+                )?;
             }
         }
         debug!("logic.count results: ok={ok} failures={failures} skipped_bc={skipped_bc}");
@@ -2819,6 +3109,22 @@ fn parse_gtf_fields(
         get(7),
         get(8),
     )
+}
+
+#[cfg(feature = "bam")]
+fn diagnostics_sample<'a>(
+    counter: &'a ExInCounter,
+    record: &Record,
+) -> Option<std::borrow::Cow<'a, str>> {
+    let Some(tag) = &counter.sample_tag else {
+        return Some(std::borrow::Cow::Borrowed(&counter.sampleid));
+    };
+    let tag: [u8; 2] = tag.as_bytes().try_into().ok()?;
+    record
+        .data()
+        .get(&tag)
+        .and_then(|value| value.ok())
+        .map(|value| std::borrow::Cow::Owned(aux_to_string(value)))
 }
 
 #[cfg(feature = "bam")]

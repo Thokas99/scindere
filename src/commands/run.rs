@@ -637,7 +637,7 @@ fn run_inner_with_options(
                     }
                     Ok(())
                 };
-                exincounter.count_stream_with_budget(
+                let tail_diagnostics = exincounter.count_stream_with_diagnostics_with_budget(
                     bam,
                     multimap,
                     counting.cell_batch_size,
@@ -645,8 +645,14 @@ fn run_inner_with_options(
                     requested_count_bytes,
                     || resource_budget.current_safe_capacity_bytes(),
                     Some(&mut progress),
-                    |layers, keys, next| {
-                        checkpoint.commit_batch(source, next, &layers, &keys)?;
+                    |layers, keys, next, diagnostics| {
+                        checkpoint.commit_batch_with_diagnostics(
+                            source,
+                            next,
+                            &layers,
+                            &keys,
+                            &diagnostics,
+                        )?;
                         log::info!(
                             "Committed count batch {} ({} cells)",
                             checkpoint.manifest.batches.len(),
@@ -655,10 +661,11 @@ fn run_inner_with_options(
                         Ok(())
                     },
                 )?;
+                checkpoint.finish_source_with_diagnostics(source, &tail_diagnostics)?;
             }
             checkpoint_commits = commits;
         } else {
-            exincounter.count_stream_with_budget(
+            let tail_diagnostics = exincounter.count_stream_with_diagnostics_with_budget(
                 bam,
                 multimap,
                 counting.cell_batch_size,
@@ -666,8 +673,14 @@ fn run_inner_with_options(
                 requested_count_bytes,
                 || resource_budget.current_safe_capacity_bytes(),
                 None,
-                |layers, keys, next| {
-                    checkpoint.commit_batch(source, next, &layers, &keys)?;
+                |layers, keys, next, diagnostics| {
+                    checkpoint.commit_batch_with_diagnostics(
+                        source,
+                        next,
+                        &layers,
+                        &keys,
+                        &diagnostics,
+                    )?;
                     log::info!(
                         "Committed count batch {} ({} cells)",
                         checkpoint.manifest.batches.len(),
@@ -676,8 +689,8 @@ fn run_inner_with_options(
                     Ok(())
                 },
             )?;
+            checkpoint.finish_source_with_diagnostics(source, &tail_diagnostics)?;
         }
-        checkpoint.finish_source(source)?;
         telemetry_best_effort(telemetry, |telemetry| {
             telemetry.source_complete(source, checkpoint.manifest.batches.len())
         });

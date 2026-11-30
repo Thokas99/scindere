@@ -1,6 +1,7 @@
 use crate::count_checkpoint::Checkpoint;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use clap::Args;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Args)]
@@ -57,19 +58,53 @@ pub(crate) fn export_with_budget(
         "sample ID must be a filename stem"
     );
     std::fs::create_dir_all(folder)?;
+    let diagnostics = crate::diagnostics::build_report(checkpoint)?;
+    let report_path = folder.join(format!("{sample}.diagnostics.json"));
+    write_diagnostics_report(&report_path, &diagnostics.value)?;
     if matches!(format, "h5ad" | "both") {
         let path = folder.join(format!("{sample}.h5ad"));
         log::info!("Streaming H5AD output to {}", path.display());
-        crate::count_output::write_h5ad_with_budget(checkpoint, &path, &mut budget_bytes)?;
+        crate::count_output::write_h5ad_with_report_with_budget(
+            checkpoint,
+            &path,
+            &diagnostics,
+            &mut budget_bytes,
+        )?;
     }
     if matches!(format, "loom" | "both") {
         let path = folder.join(format!("{sample}.loom"));
         log::info!("Streaming loom output to {}", path.display());
-        crate::count_output::write_loom_with_budget(checkpoint, &path, &mut budget_bytes)?;
+        crate::count_output::write_loom_with_report_with_budget(
+            checkpoint,
+            &path,
+            &diagnostics,
+            &mut budget_bytes,
+        )?;
     }
     log::info!(
         "Count checkpoints retained at {}",
         checkpoint.root.display()
     );
+    Ok(())
+}
+
+fn write_diagnostics_report(path: &Path, report: &serde_json::Value) -> Result<()> {
+    let name = path
+        .file_name()
+        .context("diagnostics report needs a filename")?;
+    let partial = path.with_file_name(format!(
+        "{}.partial-{:016x}",
+        name.to_string_lossy(),
+        rand::random::<u64>()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)?;
+    serde_json::to_writer_pretty(&mut file, report)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    std::fs::rename(&partial, path)?;
+    std::fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
     Ok(())
 }

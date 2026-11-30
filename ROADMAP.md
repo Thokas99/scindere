@@ -26,10 +26,11 @@ This page tracks implemented work, remaining work and the evidence required to c
 - **Remaining:** Resume interrupted spill/merge stages and strengthen input identity beyond path, length and modification time.
 - **Validation:** Interrupt each boundary, corrupt manifests and shards, change inputs, and compare resumed output with an uninterrupted run. Fail closed on stale or corrupt data.
 
-## 5. Scientific diagnostics and reporting — Partial
+## 5. Scientific diagnostics and reporting — Implemented; performance validation limited
 
-- **Implemented:** Separate count layers, checkpoint totals and JSONL phase/resource telemetry.
-- **Remaining:** Per-molecule rejection reasons, reconciled classification summaries and standardized software-version provenance in outputs.
-- **Validation:** Reconcile diagnostics with checkpoint and matrix totals; verify known accepted and rejected molecules and H5AD/Loom metadata.
+- **Implemented:** Stable record-, alignment- and molecule-level reason identifiers; accepted ambiguous/workflow layer outcomes; bounded run/sample aggregation; v2-compatible committed diagnostics sidecar and partial legacy recovery; offline versioned JSON report; checkpoint, H5AD and Loom provenance; matrix and accounting reconciliation.
+- **Evidence:** Synthetic BAM regressions exercise all eight accepted mode names, known intron exclusions, malformed tags, interrupted sidecar writes, legacy v2 checkpoints, repeated offline export and both output formats. A 200,000-read synthetic benchmark compares the existing compact-evidence baseline to diagnostics-enabled counting; results and scope are recorded in the [benchmark report](docs/benchmarks/index.md).
+- **Remaining:** Validate counting overhead and peak memory with representative production BAMs and benchmark output/report generation on realistic multi-sample checkpoints. Synthetic measurements do not close those production gates.
+- **Specification:** [Scientific diagnostics](docs/diagnostics.md).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for validation commands, [output and checkpoint recovery](docs/output.md) for compatibility rules, and the [Rust API](docs/api.md) for library documentation. Archived implementation plans and design notes are retained outside the public docs tree.

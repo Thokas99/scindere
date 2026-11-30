@@ -1,5 +1,6 @@
 //! Bounded HDF5 slice writes from immutable sparse count checkpoints.
 use crate::count_checkpoint::{Checkpoint, SparseBatch, SparseRow};
+use crate::diagnostics::DiagnosticsReport;
 use anyhow::{ensure, Context, Result};
 use hdf5::{types::VarLenUnicode, Dataset, Group, H5Type, Location};
 use std::{collections::BTreeMap, fs, path::Path, str::FromStr};
@@ -73,6 +74,7 @@ fn metadata(
     cells: usize,
     has_samples: bool,
     anndata: bool,
+    diagnostics: &DiagnosticsReport,
 ) -> Result<(Dataset, Option<Dataset>)> {
     let genes = &checkpoint.manifest.metadata.genes;
     let obs = file.create_group(if anndata { "obs" } else { "col_attrs" })?;
@@ -137,8 +139,71 @@ fn metadata(
     if !anndata {
         let attrs = file.create_group("attrs")?;
         strings(&attrs, "LOOM_SPEC_VERSION", &["3.0.0".into()], false)?;
+        loom_provenance(&attrs, diagnostics)?;
+    } else {
+        h5ad_provenance(&file.group("uns")?, diagnostics)?;
     }
     Ok((ids, samples))
+}
+
+fn h5ad_provenance(uns: &Group, diagnostics: &DiagnosticsReport) -> Result<()> {
+    let group = uns.create_group("scindere")?;
+    encoding(&group, "dict", "0.1.0")?;
+    let value = &diagnostics.value;
+    for (name, field) in [
+        ("scindere_version", "scindere_version"),
+        ("classification_mode", "classification_mode"),
+        ("diagnostics_status", "status"),
+    ] {
+        let text = value[field].as_str().unwrap_or("").to_owned();
+        strings(&group, name, &[text], true)?;
+    }
+    let settings = serde_json::to_string(&value["classification_settings"])?;
+    strings(&group, "classification_settings_json", &[settings], true)?;
+    for (name, field) in [
+        ("diagnostics_schema_version", "schema_version"),
+        ("checkpoint_format_version", "checkpoint_format_version"),
+    ] {
+        let number = value[field].as_u64().unwrap_or(0);
+        let dataset = vector::<u32>(&group, name, 1)?;
+        dataset.write_raw(&[u32::try_from(number)?])?;
+        encoding(&dataset, "array", "0.2.0")?;
+    }
+    Ok(())
+}
+
+fn loom_provenance(attrs: &Group, diagnostics: &DiagnosticsReport) -> Result<()> {
+    let value = &diagnostics.value;
+    for (name, field) in [
+        ("scindere_version", "scindere_version"),
+        ("scindere_classification_mode", "classification_mode"),
+        ("scindere_diagnostics_status", "status"),
+    ] {
+        strings(
+            attrs,
+            name,
+            &[value[field].as_str().unwrap_or("").to_owned()],
+            false,
+        )?;
+    }
+    strings(
+        attrs,
+        "scindere_classification_settings_json",
+        &[serde_json::to_string(&value["classification_settings"])?],
+        false,
+    )?;
+    for (name, field) in [
+        ("scindere_diagnostics_schema_version", "schema_version"),
+        (
+            "scindere_checkpoint_format_version",
+            "checkpoint_format_version",
+        ),
+    ] {
+        let number = value[field].as_u64().unwrap_or(0);
+        let dataset = vector::<u32>(attrs, name, 1)?;
+        dataset.write_raw(&[u32::try_from(number)?])?;
+    }
+    Ok(())
 }
 fn total_row(batch: &SparseBatch, cell: usize) -> Result<BTreeMap<u32, u64>> {
     let mut row = BTreeMap::<u32, u64>::new();
@@ -363,12 +428,24 @@ fn atomic_output(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result
     Ok(())
 }
 pub fn write_h5ad(checkpoint: &Checkpoint, path: &Path) -> Result<()> {
-    write_h5ad_with_budget(checkpoint, path, || usize::MAX)
+    let diagnostics = crate::diagnostics::build_report(checkpoint)?;
+    write_h5ad_with_report_with_budget(checkpoint, path, &diagnostics, || usize::MAX)
 }
 
-pub(crate) fn write_h5ad_with_budget(
+#[cfg(test)]
+fn write_h5ad_with_budget(
     checkpoint: &Checkpoint,
     path: &Path,
+    mut budget_bytes: impl FnMut() -> usize,
+) -> Result<()> {
+    let diagnostics = crate::diagnostics::build_report(checkpoint)?;
+    write_h5ad_with_report_with_budget(checkpoint, path, &diagnostics, &mut budget_bytes)
+}
+
+pub(crate) fn write_h5ad_with_report_with_budget(
+    checkpoint: &Checkpoint,
+    path: &Path,
+    diagnostics: &DiagnosticsReport,
     mut budget_bytes: impl FnMut() -> usize,
 ) -> Result<()> {
     ensure!(
@@ -413,7 +490,7 @@ pub(crate) fn write_h5ad_with_budget(
     atomic_output(path, |partial| {
         let file = hdf5::File::create_excl(partial)?;
         encoding(&file, "anndata", "0.1.0")?;
-        let (ids, samples) = metadata(&file, checkpoint, cells, has_samples, true)?;
+        let (ids, samples) = metadata(&file, checkpoint, cells, has_samples, true, diagnostics)?;
         let mut x =
             CsrTarget::create::<f32>(&file.create_group("X")?, cells, meta.genes.len(), x_nnz)?;
         let group = file.create_group("layers")?;
@@ -475,12 +552,24 @@ pub(crate) fn write_h5ad_with_budget(
     })
 }
 pub fn write_loom(checkpoint: &Checkpoint, path: &Path) -> Result<()> {
-    write_loom_with_budget(checkpoint, path, || usize::MAX)
+    let diagnostics = crate::diagnostics::build_report(checkpoint)?;
+    write_loom_with_report_with_budget(checkpoint, path, &diagnostics, || usize::MAX)
 }
 
-pub(crate) fn write_loom_with_budget(
+#[cfg(test)]
+fn write_loom_with_budget(
     checkpoint: &Checkpoint,
     path: &Path,
+    mut budget_bytes: impl FnMut() -> usize,
+) -> Result<()> {
+    let diagnostics = crate::diagnostics::build_report(checkpoint)?;
+    write_loom_with_report_with_budget(checkpoint, path, &diagnostics, &mut budget_bytes)
+}
+
+pub(crate) fn write_loom_with_report_with_budget(
+    checkpoint: &Checkpoint,
+    path: &Path,
+    diagnostics: &DiagnosticsReport,
     mut budget_bytes: impl FnMut() -> usize,
 ) -> Result<()> {
     ensure!(
@@ -511,7 +600,7 @@ pub(crate) fn write_loom_with_budget(
     )?;
     atomic_output(path, |partial| {
         let file = hdf5::File::create_excl(partial)?;
-        let (ids, samples) = metadata(&file, checkpoint, cells, has_samples, false)?;
+        let (ids, samples) = metadata(&file, checkpoint, cells, has_samples, false, diagnostics)?;
         let total_dataset = matrix::<f32>(&file, "matrix", genes, cells)?;
         let group = file.create_group("layers")?;
         let narrow = meta.dtype == "uint16";

@@ -46,3 +46,38 @@ The stored reports include process wall time, peak RSS and sampled disk-use
 details. Sampling and cache limitations are recorded in each JSON file. These
 workloads differ from the 200,000-read counting case above and should not be
 compared directly.
+
+## Diagnostics and provenance overhead: 200,000 synthetic reads
+
+Measured on 2026-11-30 on the same Linux 7.0.0-44-generic host and AMD Ryzen AI
+7 450 used for the compact-evidence benchmark. Both binaries used the locked
+release profile and the same 539,461-byte, one-cell/one-UMI BAM and two-exon
+GTF. The baseline binary was built from the pre-change `HEAD`; the modified
+binary included diagnostics. Each direct counter measurement used a fresh
+process, as in the reproduction command above.
+
+| Measurement | Pre-diagnostics median | Diagnostics median | Difference |
+|---|---:|---:|---:|
+| Direct `count_stream` time, 5 runs | 0.118 s | 0.117 s | -0.8% |
+| Direct process wall time, 5 runs | 0.15 s | 0.15 s | below timer resolution |
+| Direct peak RSS, 5 runs | 97,840 KiB | 97,740 KiB | -100 KiB |
+| Full CLI counting phase, 3 runs | 0.1068 s | 0.1108 s | +3.7% |
+| Full CLI process wall time, 3 runs | 0.15 s | 0.15 s | below timer resolution |
+| Full CLI peak RSS, 3 runs | 106,468 KiB | 107,260 KiB | +792 KiB |
+| Ten output-only H5AD/Loom exports | 0.05 s | 0.07 s | +0.02 s total |
+
+The direct counter path includes fixed counters and observed classifier outcomes,
+but no durable checkpoint writes. The full CLI counting phase includes shard,
+manifest and diagnostics-ledger commits; its elapsed time is derived from the
+existing telemetry `records_per_second` at the final checkpoint commit. The
+3.7% change is below the 5% initial counting target, but the separate sidecar
+fsync cost was not isolated from the rest of checkpoint work. The ten-export
+measurement averaged about 5 ms per baseline export and 7 ms per diagnostics
+export; this one-cell workload is too small for a precise output-overhead
+estimate.
+
+For this single-batch, single-sample fixture, the diagnostics JSON was 5,539
+bytes and the checkpoint diagnostics ledger was 2,252 bytes. The peak-memory
+change was below 1 MiB. This workload exercises one very high-multiplicity UMI,
+not many-cell/many-sample aggregation, and is not representative production
+data. Performance and memory gates on representative BAMs remain open.

@@ -35,6 +35,182 @@ pub trait Logic: Send + Sync {
         geneid2ix: &HashMap<String, usize>,
         tms: &[TranscriptModel],
     ) -> Option<i32>;
+
+    /// Runs the established classifier and observes its matrix mutation to
+    /// report the terminal outcome without changing classification semantics.
+    #[doc(hidden)]
+    fn count_with_diagnostics(
+        &self,
+        molitem: &Molitem,
+        cell_bcidx: usize,
+        dict_layers_columns: &mut HashMap<String, Array2<u32>>,
+        geneid2ix: &HashMap<String, usize>,
+        tms: &[TranscriptModel],
+        outcome: &mut Option<(&'static str, bool)>,
+    ) -> Option<i32> {
+        let reason = classification_precheck(molitem, geneid2ix, tms);
+        let gene_ix = molitem
+            .mappings_record
+            .as_ref()
+            .and_then(|mappings| mappings.keys().next())
+            .and_then(|&tm_ix| tms.get(tm_ix))
+            .and_then(|tm| geneid2ix.get(&tm.geneid))
+            .copied();
+        let mut before = [0; 4];
+        let mut layer_count = 0;
+        for (index, layer) in self.layers().iter().take(4).enumerate() {
+            before[index] = gene_ix
+                .and_then(|gene_ix| {
+                    dict_layers_columns
+                        .get(*layer)
+                        .map(|array| array[[gene_ix, cell_bcidx]])
+                })
+                .unwrap_or(0);
+            layer_count += 1;
+        }
+        let status = self.count(molitem, cell_bcidx, dict_layers_columns, geneid2ix, tms);
+        if self.layers().len() > 4
+            || !matches!(
+                self.name(),
+                "Permissive10X"
+                    | "Intermediate10X"
+                    | "ValidatedIntrons10X"
+                    | "Stricter10X"
+                    | "ObservedSpanning10X"
+                    | "Discordant10X"
+                    | "SmartSeq2"
+            )
+        {
+            *outcome = None;
+            return status;
+        }
+        for (index, layer) in self.layers().iter().take(layer_count).enumerate() {
+            let after = gene_ix
+                .and_then(|gene_ix| {
+                    dict_layers_columns
+                        .get(*layer)
+                        .map(|array| array[[gene_ix, cell_bcidx]])
+                })
+                .unwrap_or(0);
+            if after != before[index] {
+                let Some(name) = stable_layer_name(layer) else {
+                    *outcome = None;
+                    return status;
+                };
+                *outcome = Some((name, true));
+                return status;
+            }
+        }
+        *outcome = Some((
+            reason.unwrap_or_else(|| workflow_rejection(self.name(), molitem, tms)),
+            false,
+        ));
+        status
+    }
+}
+
+fn stable_layer_name(name: &str) -> Option<&'static str> {
+    match name {
+        "spliced" => Some("spliced"),
+        "unspliced" => Some("unspliced"),
+        "ambiguous" => Some("ambiguous"),
+        "spanning" => Some("spanning"),
+        _ => None,
+    }
+}
+
+fn classification_precheck(
+    molitem: &Molitem,
+    geneid2ix: &HashMap<String, usize>,
+    tms: &[TranscriptModel],
+) -> Option<&'static str> {
+    let mappings = molitem.mappings_record.as_ref()?;
+    if mappings.is_empty() {
+        return Some("no_compatible_transcript");
+    }
+    let mut gene = None;
+    for &index in mappings.keys() {
+        let Some(tm) = tms.get(index) else {
+            continue;
+        };
+        match gene {
+            Some(previous) if previous != tm.geneid.as_str() => {
+                return Some("multiple_gene_assignments");
+            }
+            None => gene = Some(tm.geneid.as_str()),
+            _ => {}
+        }
+    }
+    match gene {
+        None => Some("no_compatible_transcript"),
+        Some(id) if !geneid2ix.contains_key(id) => Some("gene_not_indexed"),
+        _ => None,
+    }
+}
+
+fn workflow_rejection(name: &str, molitem: &Molitem, tms: &[TranscriptModel]) -> &'static str {
+    let Some(mappings) = molitem.mappings_record.as_ref() else {
+        return "no_compatible_transcript";
+    };
+    let mut only_introns = true;
+    let mut any_intron = false;
+    let mut any_exon = false;
+    let mut validated_intron = false;
+    let mut observed_span = false;
+    let mut last_segments_len = 0;
+    for (&tm_index, segments) in mappings {
+        last_segments_len = segments.len();
+        let Some(tm) = tms.get(tm_index) else {
+            continue;
+        };
+        for segment in segments {
+            if segment.maps_to_intron() {
+                any_intron = true;
+                validated_intron |= segment.feature.is_validated;
+                if segment.feature.is_validated {
+                    if segment
+                        .feature
+                        .end_overlaps_with_part_of(segment.segment, MIN_FLANK)
+                    {
+                        let index = segment.feature.get_downstream_exon_idx(tm);
+                        observed_span |= tm.list_features.get(index).is_some_and(|exon| {
+                            exon.start_overlaps_with_part_of(segment.segment, MIN_FLANK)
+                        });
+                    }
+                    if segment
+                        .feature
+                        .start_overlaps_with_part_of(segment.segment, MIN_FLANK)
+                    {
+                        let index = segment.feature.get_upstream_exon_idx(tm);
+                        observed_span |= tm.list_features.get(index).is_some_and(|exon| {
+                            exon.end_overlaps_with_part_of(segment.segment, MIN_FLANK)
+                        });
+                    }
+                }
+            } else if segment.maps_to_exon() {
+                only_introns = false;
+                any_exon = true;
+            }
+        }
+    }
+    if only_introns && any_intron && !any_exon {
+        match name {
+            "Intermediate10X" if !validated_intron && last_segments_len == 1 => {
+                return "nonvalidated_intron_singleton";
+            }
+            "ValidatedIntrons10X" | "Stricter10X" if !validated_intron => {
+                return "nonvalidated_intron";
+            }
+            "Stricter10X" if validated_intron && last_segments_len == 1 => {
+                return "validated_intron_singleton";
+            }
+            "ObservedSpanning10X" if !observed_span => {
+                return "intron_only_without_observed_spanning";
+            }
+            _ => {}
+        }
+    }
+    "unsupported_evidence_combination"
 }
 
 // ---------------------------------------------------------------------------

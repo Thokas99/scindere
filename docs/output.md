@@ -1,6 +1,10 @@
 # Output and checkpoint recovery
 
 Scindere writes spliced, unspliced and ambiguous molecule counts to H5AD or Loom.
+It also writes `<sample>.diagnostics.json` and embeds software, workflow and
+diagnostic-status provenance in both output formats. See the
+[scientific diagnostics specification](diagnostics.md) for accounting units,
+reason identifiers and report semantics.
 
 | Format | Matrix orientation | Storage |
 |---|---|---|
@@ -15,13 +19,21 @@ computation fully sparse.
 
 A checkpoint is a durable directory containing metadata, a manifest and
 compressed sparse count-batch shards. The manifest records source progress and
-batch totals. A writer lock prevents concurrent counting writers. Resume
-validates metadata and every committed shard before continuing.
+batch totals. New v2 manifests may also carry an optional diagnostics identity,
+committed sidecar byte offset and completeness flag. Bounded diagnostic deltas
+are stored in a checkpoint-local JSONL ledger; an uncommitted sidecar tail is
+truncated on resume. A writer lock prevents concurrent counting writers.
+Resume validates metadata and every committed shard before continuing.
 
 The current format is version 2. The reader migrates version 1 checkpoints to
 version 2 during resume. The Scindere rebrand did not change serialization,
 default paths or count settings, so matching `velocyto-rs-lite` checkpoints
 remain readable.
+
+Older v2 checkpoints without diagnostic metadata remain readable and resumable.
+Their historical diagnostics are reported as unavailable. A resumed legacy
+checkpoint records only newly counted work and reports partial diagnostics;
+the unavailable history is never treated as zero.
 
 Resume compares canonical input paths, file sizes, modification times and
 counting settings. These checks are not cryptographic content hashes. Shard

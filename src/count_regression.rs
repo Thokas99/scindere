@@ -673,6 +673,38 @@ fn cli_checkpoint_resume_and_output_only_without_inputs() {
         telemetry.to_str().unwrap(),
     ];
     crate::commands::run::run(Cli::parse_from(&args).args).unwrap();
+    let report_path = folder.join("test.diagnostics.json");
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["scindere_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(report["classification_mode"], "Default");
+    assert_eq!(report["status"], "complete");
+    assert_eq!(report["totals"]["input_records"], 450);
+    assert_eq!(report["totals"]["candidate_molecules"], 450);
+    assert_eq!(report["totals"]["accepted_by_layer"]["spliced"], 450);
+    assert_eq!(report["totals"]["rejected_molecules"], 0);
+    assert_eq!(report["totals"]["matrix_count_totals"]["spliced"], 450);
+    assert_eq!(report["samples"]["S1"]["accepted_by_layer"]["spliced"], 450);
+    let output = hdf5::File::open(folder.join("test.h5ad")).unwrap();
+    assert_eq!(
+        output
+            .dataset("uns/scindere/scindere_version")
+            .unwrap()
+            .read_raw::<hdf5::types::VarLenUnicode>()
+            .unwrap()[0]
+            .as_str(),
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(
+        output
+            .dataset("uns/scindere/diagnostics_status")
+            .unwrap()
+            .read_raw::<hdf5::types::VarLenUnicode>()
+            .unwrap()[0]
+            .as_str(),
+        "complete"
+    );
     let events: Vec<serde_json::Value> = std::fs::read_to_string(&telemetry)
         .unwrap()
         .lines()
@@ -732,8 +764,182 @@ fn cli_checkpoint_resume_and_output_only_without_inputs() {
         verbose: false,
     })
     .unwrap();
+    let recovered: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("recovered/test.diagnostics.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recovered, report);
     let file = hdf5::File::open(dir.path().join("recovered/test.h5ad")).unwrap();
     assert_eq!(file.dataset("obs/_index").unwrap().size(), 3);
+}
+
+#[test]
+fn all_classifiers_report_accepted_ambiguous_and_workflow_specific_rejections() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: crate::commands::run::RunArgs,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (bam, gtf) = fixture(dir.path());
+    let whitelist = dir.path().join("barcodes.txt");
+    std::fs::write(&whitelist, "a\nb\nc\n").unwrap();
+    let modes = [
+        ("Default", None),
+        ("Permissive10X", None),
+        ("Intermediate10X", Some("nonvalidated_intron_singleton")),
+        ("ValidatedIntrons10X", Some("nonvalidated_intron")),
+        ("Stricter10X", Some("nonvalidated_intron")),
+        (
+            "ObservedSpanning10X",
+            Some("intron_only_without_observed_spanning"),
+        ),
+        ("Discordant10X", None),
+        ("SmartSeq2", None),
+    ];
+    for (mode, rejection_reason) in modes {
+        let output = dir.path().join(mode);
+        let args = Cli::parse_from([
+            "cmd",
+            &bam,
+            &gtf,
+            "-b",
+            whitelist.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+            "-e",
+            "sample",
+            "-l",
+            mode,
+            "--cb-tag",
+            "CB",
+            "--ub-tag",
+            "MA",
+            "--sample-tag",
+            "ST",
+            "--samtools-threads",
+            "1",
+            "--cell-batch-size",
+            "1",
+            "--count-memory-mb",
+            "4",
+            "--output-format",
+            "both",
+        ]);
+        crate::commands::run::run(args.args).unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("sample.diagnostics.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["status"], "complete", "{mode}");
+        assert_eq!(report["classification_mode"], mode, "{mode}");
+        assert_eq!(report["totals"]["input_records"], 15, "{mode}");
+        assert_eq!(
+            report["totals"]["accepted_by_layer"]["ambiguous"], 3,
+            "{mode}"
+        );
+        assert_eq!(report["reconciliation"]["matrix_layers"], true, "{mode}");
+        if let Some(reason) = rejection_reason {
+            assert_eq!(report["rejections"][reason], 3, "{mode}/{reason}");
+        }
+        let layers = if mode == "SmartSeq2" {
+            ["spliced", "unspliced", "ambiguous", "spanning"].as_slice()
+        } else {
+            ["spliced", "unspliced", "ambiguous"].as_slice()
+        };
+        for layer in layers {
+            let h5ad_counts = read_h5ad_counts(&output.join("sample.h5ad"), layer);
+            let loom_counts = read_loom_counts(&output.join("sample.loom"), layer);
+            assert_eq!(h5ad_counts, loom_counts, "{mode}/{layer}");
+            let exported_sum: u64 = h5ad_counts
+                .values()
+                .flat_map(|genes| genes.values())
+                .map(|&count| u64::from(count))
+                .sum();
+            assert_eq!(
+                report["totals"]["matrix_count_totals"][layer], exported_sum,
+                "{mode}/{layer}"
+            );
+        }
+        let h5ad = hdf5::File::open(output.join("sample.h5ad")).unwrap();
+        let loom = hdf5::File::open(output.join("sample.loom")).unwrap();
+        for (file, path) in [
+            (&h5ad, "uns/scindere/diagnostics_status"),
+            (&loom, "attrs/scindere_diagnostics_status"),
+        ] {
+            assert_eq!(
+                file.dataset(path)
+                    .unwrap()
+                    .read_raw::<hdf5::types::VarLenUnicode>()
+                    .unwrap()[0]
+                    .as_str(),
+                "complete",
+                "{mode}/{path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_tags_are_reported_as_input_record_filters() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: crate::commands::run::RunArgs,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (bam, gtf) = tag_edge_fixture(dir.path());
+    let whitelist = dir.path().join("barcodes.txt");
+    std::fs::write(&whitelist, "a\n").unwrap();
+    let output = dir.path().join("out");
+    let args = Cli::parse_from([
+        "cmd",
+        &bam,
+        &gtf,
+        "-b",
+        whitelist.to_str().unwrap(),
+        "-o",
+        output.to_str().unwrap(),
+        "-e",
+        "sample",
+        "--cb-tag",
+        "CB",
+        "--ub-tag",
+        "MA",
+        "--sample-tag",
+        "ST",
+        "--samtools-threads",
+        "1",
+        "--output-format",
+        "both",
+    ]);
+    crate::commands::run::run(args.args).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("sample.diagnostics.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["status"], "complete");
+    assert_eq!(report["totals"]["input_records"], 5);
+    assert_eq!(report["totals"]["filtered_records"], 3);
+    assert_eq!(
+        report["filtering"]["input_records_by_reason"]["invalid_cell_barcode"],
+        1
+    );
+    assert_eq!(
+        report["filtering"]["input_records_by_reason"]["invalid_umi"],
+        1
+    );
+    assert_eq!(
+        report["filtering"]["input_records_by_reason"]["barcode_not_whitelisted"],
+        1
+    );
+    assert_eq!(report["totals"]["usable_alignments"], 2);
+    assert_eq!(report["totals"]["candidate_molecules"], 2);
+    assert_eq!(report["totals"]["accepted_by_layer"]["spliced"], 2);
+    assert_eq!(report["samples"]["S1"]["input_records"], 5);
+    assert_eq!(report["unattributed"]["input_records"], 0);
+    assert_eq!(report["reconciliation"]["input_records"], true);
+    assert_eq!(report["reconciliation"]["matrix_layers"], true);
 }
 
 #[test]
@@ -974,6 +1180,16 @@ fn differential_against_original_cli() {
             let checkpoint =
                 crate::count_checkpoint::Checkpoint::open(&optimized_out.join("reference.counts"))
                     .unwrap();
+            let diagnostics: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(optimized_out.join("reference.diagnostics.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(diagnostics["schema_version"], 1, "{case}/{logic}");
+            assert_eq!(diagnostics["status"], "complete", "{case}/{logic}");
+            assert_eq!(diagnostics["classification_mode"], logic, "{case}/{logic}");
+            assert_eq!(diagnostics["reconciliation"]["input_records"], true);
+            assert_eq!(diagnostics["reconciliation"]["alignment_outcomes"], true);
+            assert_eq!(diagnostics["reconciliation"]["molecule_outcomes"], true);
             let events: Vec<serde_json::Value> = std::fs::read_to_string(&telemetry)
                 .unwrap()
                 .lines()
@@ -1008,6 +1224,15 @@ fn differential_against_original_cli() {
                 assert_eq!(
                     optimized_h5ad, optimized_loom,
                     "optimized format counts {case}/{logic}/{layer}"
+                );
+                let matrix_total: u64 = optimized_h5ad
+                    .values()
+                    .flat_map(BTreeMap::values)
+                    .map(|&value| u64::from(value))
+                    .sum();
+                assert_eq!(
+                    diagnostics["totals"]["matrix_count_totals"][layer], matrix_total,
+                    "diagnostics matrix reconciliation {case}/{logic}/{layer}"
                 );
                 if case == "core" && logic == "Default" {
                     let total: u64 = reference_h5ad

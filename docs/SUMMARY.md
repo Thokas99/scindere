@@ -12,6 +12,7 @@
 
 - [Configuration](configuration.md)
 - [Output & Recovery](output.md)
+- [Scientific Diagnostics](diagnostics.md)
 - [Troubleshooting](troubleshooting.md)
 
 # Reference

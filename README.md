@@ -23,6 +23,7 @@ analysis but does not infer velocity; molecule classification follows velocyto.
 
 - **Memory-aware processing:** adapts complete-barcode batches and checkpoint export to available memory.
 - **Recoverable execution:** resumes validated checkpoints and exports completed runs without source alignments.
+- **Scientific diagnostics:** writes checkpoint-backed, reconciled molecule accounting and versioned H5AD/Loom provenance.
 - **Efficient storage:** commits compressed sparse count shards and streams them to output.
 - **Platform flexibility:** generic BAM, 10x Genomics, BD Rhapsody, DropEst and Smart-seq2 workflows.
 - **Interoperability:** H5AD or Loom output with separate spliced, unspliced and ambiguous layers.

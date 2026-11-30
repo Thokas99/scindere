@@ -1,4 +1,8 @@
 //! Durable sparse count batches. Complete shards are immutable; failures never clean them up.
+use crate::diagnostics::{
+    checkpoint_ledger_path as diagnostics_path, new_checkpoint_id as new_diagnostics_id,
+    DiagnosticsDelta, LedgerRecord, CHECKPOINT_DIAGNOSTICS_SCHEMA_VERSION, MAX_LEDGER_LINE_BYTES,
+};
 use anyhow::{bail, ensure, Context, Result};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use ndarray::Array2;
@@ -6,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -149,6 +153,12 @@ pub struct Manifest {
     pub metadata: Metadata,
     pub sources: Vec<Progress>,
     pub batches: Vec<BatchInfo>,
+    #[serde(default)]
+    pub diagnostics_id: Option<String>,
+    #[serde(default)]
+    pub diagnostics_offset: Option<u64>,
+    #[serde(default)]
+    pub diagnostics_complete: bool,
 }
 impl Manifest {
     pub fn complete(&self) -> bool {
@@ -220,6 +230,7 @@ pub struct Checkpoint {
     pub root: PathBuf,
     pub manifest: Manifest,
     _lock: Option<File>,
+    diagnostics_writer: Option<File>,
 }
 impl Checkpoint {
     pub fn create(root: &Path, metadata: Metadata) -> Result<Self> {
@@ -239,6 +250,12 @@ impl Checkpoint {
                 complete: false,
             })
             .collect();
+        let diagnostics_id = new_diagnostics_id();
+        let diagnostics_writer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(diagnostics_path(root, &diagnostics_id)?)?;
         let out = Self {
             root: root.into(),
             manifest: Manifest {
@@ -246,8 +263,12 @@ impl Checkpoint {
                 metadata,
                 sources,
                 batches: vec![],
+                diagnostics_id: Some(diagnostics_id),
+                diagnostics_offset: Some(0),
+                diagnostics_complete: true,
             },
             _lock: Some(lock),
+            diagnostics_writer: Some(diagnostics_writer),
         };
         out.save_metadata()?;
         out.save()?;
@@ -274,6 +295,24 @@ impl Checkpoint {
         ensure!(
             matches!(manifest.version, 1 | VERSION),
             "unsupported checkpoint version"
+        );
+        ensure!(
+            manifest.diagnostics_id.is_some() == manifest.diagnostics_offset.is_some(),
+            "invalid checkpoint diagnostics identity"
+        );
+        if let (Some(id), Some(offset)) = (&manifest.diagnostics_id, manifest.diagnostics_offset) {
+            let path = diagnostics_path(root, id)?;
+            ensure!(
+                fs::metadata(path)
+                    .context("missing checkpoint diagnostics ledger")?
+                    .len()
+                    >= offset,
+                "checkpoint diagnostics ledger is shorter than its committed offset"
+            );
+        }
+        ensure!(
+            !manifest.diagnostics_complete || manifest.diagnostics_id.is_some(),
+            "complete diagnostics have no ledger"
         );
         if manifest.version == VERSION {
             let metadata = File::open(root.join("metadata.json"))?;
@@ -314,6 +353,7 @@ impl Checkpoint {
             root: root.into(),
             manifest,
             _lock: None,
+            diagnostics_writer: None,
         })
     }
     pub fn resume(root: &Path, metadata: &Metadata) -> Result<Self> {
@@ -339,6 +379,7 @@ impl Checkpoint {
             out.manifest.version = VERSION;
             out.save()?;
         }
+        out.open_diagnostics_writer()?;
         Ok(out)
     }
     fn save_metadata(&self) -> Result<()> {
@@ -389,6 +430,29 @@ impl Checkpoint {
         offset: u64,
         layers: &DenseLayers,
         keys: &[String],
+    ) -> Result<()> {
+        self.commit_batch_inner(source, offset, layers, keys, None)
+    }
+
+    #[cfg_attr(not(feature = "bam"), allow(dead_code))]
+    pub(crate) fn commit_batch_with_diagnostics(
+        &mut self,
+        source: usize,
+        offset: u64,
+        layers: &DenseLayers,
+        keys: &[String],
+        diagnostics: &DiagnosticsDelta,
+    ) -> Result<()> {
+        self.commit_batch_inner(source, offset, layers, keys, Some(diagnostics))
+    }
+
+    fn commit_batch_inner(
+        &mut self,
+        source: usize,
+        offset: u64,
+        layers: &DenseLayers,
+        keys: &[String],
+        diagnostics: Option<&DiagnosticsDelta>,
     ) -> Result<()> {
         ensure!(self._lock.is_some(), "checkpoint opened read-only");
         ensure!(
@@ -468,6 +532,21 @@ impl Checkpoint {
         w.get_ref().sync_all()?;
         fs::rename(&partial, self.root.join(&file))?;
         File::open(&self.root)?.sync_all()?;
+        if let Some(diagnostics) = diagnostics {
+            let record = LedgerRecord::Batch {
+                schema_version: CHECKPOINT_DIAGNOSTICS_SCHEMA_VERSION,
+                checkpoint_id: self.manifest.diagnostics_id.clone().context(
+                    "checkpoint diagnostics ledger is unavailable; resume the checkpoint first",
+                )?,
+                batch_index: self.manifest.batches.len(),
+                source_index: source,
+                offset,
+                diagnostics: diagnostics.clone(),
+            };
+            self.manifest.diagnostics_offset = Some(self.append_diagnostics_record(&record)?);
+        } else {
+            self.manifest.diagnostics_complete = false;
+        }
         self.manifest.batches.push(BatchInfo {
             file,
             rows: keys.len(),
@@ -478,12 +557,96 @@ impl Checkpoint {
         self.save()
     }
     pub fn finish_source(&mut self, source: usize) -> Result<()> {
+        self.finish_source_inner(source, None)
+    }
+    #[cfg_attr(not(feature = "bam"), allow(dead_code))]
+    pub(crate) fn finish_source_with_diagnostics(
+        &mut self,
+        source: usize,
+        diagnostics: &DiagnosticsDelta,
+    ) -> Result<()> {
+        self.finish_source_inner(source, Some(diagnostics))
+    }
+    fn finish_source_inner(
+        &mut self,
+        source: usize,
+        diagnostics: Option<&DiagnosticsDelta>,
+    ) -> Result<()> {
         ensure!(
             self._lock.is_some() && source < self.manifest.sources.len(),
             "invalid counting source"
         );
+        if let Some(diagnostics) = diagnostics {
+            let record = LedgerRecord::SourceFinished {
+                schema_version: CHECKPOINT_DIAGNOSTICS_SCHEMA_VERSION,
+                checkpoint_id: self.manifest.diagnostics_id.clone().context(
+                    "checkpoint diagnostics ledger is unavailable; resume the checkpoint first",
+                )?,
+                source_index: source,
+                diagnostics: diagnostics.clone(),
+            };
+            self.manifest.diagnostics_offset = Some(self.append_diagnostics_record(&record)?);
+        } else {
+            self.manifest.diagnostics_complete = false;
+        }
         self.manifest.sources[source].complete = true;
         self.save()
+    }
+
+    fn open_diagnostics_writer(&mut self) -> Result<()> {
+        ensure!(self._lock.is_some(), "checkpoint opened read-only");
+        let (id, offset) = match (
+            self.manifest.diagnostics_id.clone(),
+            self.manifest.diagnostics_offset,
+        ) {
+            (Some(id), Some(offset)) => (id, offset),
+            (None, None) => {
+                let id = new_diagnostics_id();
+                self.manifest.diagnostics_id = Some(id.clone());
+                self.manifest.diagnostics_offset = Some(0);
+                self.manifest.diagnostics_complete = false;
+                (id, 0)
+            }
+            _ => bail!("invalid checkpoint diagnostics identity"),
+        };
+        let path = diagnostics_path(&self.root, &id)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(self.manifest.diagnostics_offset == Some(0) && !path.exists())
+            .open(&path)
+            .with_context(|| format!("Opening checkpoint diagnostics ledger {}", path.display()))?;
+        ensure!(
+            file.metadata()?.len() >= offset,
+            "checkpoint diagnostics ledger is shorter than its committed offset"
+        );
+        file.set_len(offset)?;
+        file.seek(SeekFrom::End(0))?;
+        file.sync_all()?;
+        self.diagnostics_writer = Some(file);
+        if self.manifest.diagnostics_id.as_deref() == Some(id.as_str())
+            && self.manifest.diagnostics_offset == Some(0)
+            && !self.manifest.diagnostics_complete
+        {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    fn append_diagnostics_record(&mut self, record: &LedgerRecord) -> Result<u64> {
+        let writer = self
+            .diagnostics_writer
+            .as_mut()
+            .context("checkpoint diagnostics ledger is not open for writing")?;
+        let encoded = serde_json::to_vec(record)?;
+        ensure!(
+            (encoded.len() as u64).saturating_add(1) <= MAX_LEDGER_LINE_BYTES,
+            "checkpoint diagnostics record exceeds size limit"
+        );
+        writer.write_all(&encoded)?;
+        writer.write_all(b"\n")?;
+        writer.sync_all()?;
+        Ok(writer.seek(SeekFrom::End(0))?)
     }
     pub fn read_batch(&self, index: usize) -> Result<SparseBatch> {
         self.read_batch_with_limit(index, usize::MAX)
@@ -600,6 +763,7 @@ fn get_u32(r: &mut impl Read) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::{DiagnosticsDelta, InputFilter};
     use ndarray::array;
 
     #[test]
@@ -676,6 +840,135 @@ mod tests {
         drop(store);
         let reopened = Checkpoint::resume(&root, &metadata).unwrap();
         assert_eq!(reopened.read_batch(0).unwrap().layers, batch.layers);
+    }
+
+    #[test]
+    fn legacy_v2_checkpoint_without_diagnostics_remains_readable_and_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("legacy-counts");
+        let metadata = Metadata::test_metadata();
+        let mut checkpoint = Checkpoint::create(&root, metadata.clone()).unwrap();
+        let layers = [
+            ("ambiguous".into(), Array2::zeros((2, 0))),
+            ("spliced".into(), Array2::zeros((2, 0))),
+            ("unspliced".into(), Array2::zeros((2, 0))),
+        ]
+        .into();
+        checkpoint.commit_batch(0, 17, &layers, &[]).unwrap();
+        checkpoint.finish_source(0).unwrap();
+        drop(checkpoint);
+
+        let manifest_path = root.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest.as_object_mut().unwrap().remove("diagnostics_id");
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("diagnostics_offset");
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("diagnostics_complete");
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let reopened = Checkpoint::open(&root).unwrap();
+        assert_eq!(reopened.manifest.version, VERSION);
+        assert!(reopened.manifest.complete());
+        assert_eq!(reopened.manifest.batches.len(), 1);
+        assert_eq!(
+            crate::diagnostics::build_report(&reopened).unwrap().value["status"],
+            "unavailable"
+        );
+        drop(reopened);
+
+        let resumed = Checkpoint::resume(&root, &metadata).unwrap();
+        assert_eq!(resumed.manifest.version, VERSION);
+        assert!(!resumed.manifest.diagnostics_complete);
+        assert!(resumed.manifest.diagnostics_id.is_some());
+        assert!(resumed.manifest.complete());
+    }
+
+    #[test]
+    fn committed_diagnostics_ignore_and_truncate_uncommitted_ledger_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("counts");
+        let metadata = Metadata::test_metadata();
+        let mut checkpoint = Checkpoint::create(&root, metadata.clone()).unwrap();
+        let layers = [
+            ("ambiguous".into(), Array2::zeros((2, 0))),
+            ("spliced".into(), Array2::zeros((2, 0))),
+            ("unspliced".into(), Array2::zeros((2, 0))),
+        ]
+        .into();
+        let mut diagnostics = DiagnosticsDelta::default();
+        diagnostics
+            .input_filtered(None, InputFilter::Unmapped)
+            .unwrap();
+        checkpoint
+            .commit_batch_with_diagnostics(0, 100, &layers, &[], &diagnostics)
+            .unwrap();
+        let committed_offset = checkpoint.manifest.diagnostics_offset.unwrap();
+        let sidecar = crate::diagnostics::checkpoint_ledger_path(
+            &root,
+            checkpoint.manifest.diagnostics_id.as_deref().unwrap(),
+        )
+        .unwrap();
+        drop(checkpoint);
+
+        OpenOptions::new()
+            .append(true)
+            .open(&sidecar)
+            .unwrap()
+            .write_all(b"{interrupted record")
+            .unwrap();
+        let mut resumed = Checkpoint::resume(&root, &metadata).unwrap();
+        assert_eq!(std::fs::metadata(&sidecar).unwrap().len(), committed_offset);
+        resumed
+            .finish_source_with_diagnostics(0, &DiagnosticsDelta::default())
+            .unwrap();
+        let report = crate::diagnostics::build_report(&resumed).unwrap().value;
+        assert_eq!(report["status"], "complete");
+        assert_eq!(report["totals"]["input_records"], 1);
+        assert_eq!(
+            report["filtering"]["input_records_by_reason"]["unmapped"],
+            1
+        );
+        assert_eq!(resumed.manifest.version, VERSION);
+    }
+
+    #[test]
+    fn empty_diagnostic_run_reports_zero_totals_and_undefined_rates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut checkpoint =
+            Checkpoint::create(&dir.path().join("empty"), Metadata::test_metadata()).unwrap();
+        let layers = [
+            ("ambiguous".into(), Array2::zeros((2, 0))),
+            ("spliced".into(), Array2::zeros((2, 0))),
+            ("unspliced".into(), Array2::zeros((2, 0))),
+        ]
+        .into();
+        let empty = DiagnosticsDelta::default();
+        checkpoint
+            .commit_batch_with_diagnostics(0, 0, &layers, &[], &empty)
+            .unwrap();
+        checkpoint
+            .finish_source_with_diagnostics(0, &empty)
+            .unwrap();
+        let report = crate::diagnostics::build_report(&checkpoint).unwrap().value;
+        assert_eq!(report["status"], "complete");
+        assert_eq!(report["totals"]["input_records"], 0);
+        assert_eq!(report["totals"]["accepted_by_layer"]["spliced"], 0);
+        assert_eq!(report["totals"]["rejected_molecules"], 0);
+        assert_eq!(
+            report["rates"]["usable_alignment_rate"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            report["rates"]["accepted_per_eligible_molecule"],
+            serde_json::Value::Null
+        );
+        assert_eq!(report["reconciliation"]["matrix_layers"], true);
     }
 
     #[test]
