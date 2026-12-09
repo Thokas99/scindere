@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## Scindere 0.2.0 — native 10x and BD Rhapsody support
+
 - Add the `runbd` command for BD Rhapsody WTA: integer `CB` cell-label indexes, RSEC-adjusted `MA` molecular identifiers, `CN` putative-cell filtering, and discovery of the Bioproduct BAM and RSEC barcode whitelist from a pipeline folder.
 - Expose the inherited minimum-molecule cell filter through `--min-molecules` (default 80; `0` keeps every cell) on `run`, `run10x` and `runbd`, with whitelist runs unaffected.
 - Add `--no-sample-prefix` so cell identifiers keep the native barcode; exports fail when two samples would then share an identifier.
@@ -13,9 +15,9 @@
 - Treat a bare whitelist barcode (including BD Rhapsody's integer index) as carrying no GEM-group suffix.
 - Add technology regressions covering 10x and BD barcode extraction, UMI handling, cell filtering, count conservation and AnnData interoperability.
 
+The molecule-classification method follows velocyto and La Manno et al.; Scindere does not introduce a new classifier. The history before Scindere, including contributions inherited from velocyto-rs-lite, is documented in [Citation & Credits](docs/citation.md).
+
 ## Scindere 0.1.0 — initial development
 
 - Establish Scindere as an independent project while preserving the inherited counting interface, checkpoint format and H5AD/Loom behavior.
 - Carry forward bounded batch counting, sparse checkpointing, streamed export and execution telemetry.
-
-The history before Scindere, including contributions inherited from velocyto-rs-lite, is documented in [Citation & Credits](docs/citation.md).

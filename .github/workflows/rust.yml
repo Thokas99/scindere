@@ -34,7 +34,7 @@ jobs:
       - name: Check CLI
         shell: bash
         run: |
-          [[ "$(target/release/scindere --version)" == "scindere 0.1.0" ]]
+          [[ "$(target/release/scindere --version)" == "scindere 0.2.0" ]]
           target/release/scindere --help | grep -q 'write-output'
       - name: Check package contents
         run: cargo package --list

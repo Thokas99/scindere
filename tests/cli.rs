@@ -14,7 +14,7 @@ fn cli_uses_scindere_name_and_exposes_required_commands() {
 }
 
 #[test]
-fn cli_reports_initial_development_version() {
+fn cli_reports_development_version() {
     let output = Command::new(env!("CARGO_BIN_EXE_scindere"))
         .arg("--version")
         .output()
@@ -22,7 +22,7 @@ fn cli_reports_initial_development_version() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
-        "scindere 0.1.0"
+        concat!("scindere ", env!("CARGO_PKG_VERSION"))
     );
 }
 
