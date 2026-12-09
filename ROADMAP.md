@@ -35,3 +35,11 @@ This page tracks implemented work, remaining work and the evidence required to c
 - **Specification:** [Scientific diagnostics](docs/diagnostics.md).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for validation commands, [output and checkpoint recovery](docs/output.md) for compatibility rules, and the [Rust API](docs/api.md) for library documentation. Archived implementation plans and design notes are retained outside the public docs tree.
+
+## 6. Native 10x and BD Rhapsody commands — Unresolved input failure
+
+- **Implemented:** The `runbd` command applies the documented BD Rhapsody WTA conventions (integer `CB` cell-label indexes, RSEC-adjusted `MA` molecular identifiers, `CN` putative-cell filtering) and discovers the Bioproduct BAM and RSEC barcode whitelist from a pipeline folder, reusing the shared counting, checkpoint, diagnostics and export paths. The `inspect` command reports the conventions a BAM uses. Corrected molecular identifiers are used without a raw-UMI fallback; reads lacking them are reported as input filters. The inherited minimum-molecule cell filter is exposed as `--min-molecules`, with whitelist runs unaffected, and `--no-sample-prefix` keeps native cell identifiers, refusing an export whose identifiers would collide.
+- **Unresolved:** `runbd` on a synthetic BAM converted from a hand-written SAM that is not coordinate sorted failed with an I/O error (`No such file or directory (os error 2)`). The cause is not identified: the same command and flags succeed on a properly ordered synthetic BAM, and the equivalent code path is covered by passing regressions. Not investigated further.
+- **Validation:** Synthetic regressions cover 10x and BD barcode extraction, UMI handling, cell filtering, count conservation, identifier handling and AnnData interoperability. Real-data validation is not covered.
+- **Remaining:** Reproduce the unresolved BAM failure on ordered input and determine its cause, then validate both commands on representative 10x and BD Rhapsody BAMs.
+- **Specification:** [Supported workflows](docs/supported-workflows.md).

@@ -54,6 +54,46 @@ pub struct Run10xArgs {
     /// BAM tag for UMI barcode (overrides auto-detection; e.g. `UB` or `XM`)
     #[arg(long)]
     pub ub_tag: Option<String>,
+    /// Output file path (default: `<samplefolder>/<sampleid>.<format>`).
+    /// Accepts `sample.h5ad`; the extension selects the output format.
+    #[arg(short = 'o', long)]
+    pub output: Option<String>,
+    /// Parallel barcode-counting workers (alias of `--count-threads`)
+    #[arg(long)]
+    pub threads: Option<usize>,
+    /// Counting memory ceiling; accepts `32G`, `512M` or a plain MiB number
+    /// (alias of `--count-memory-mb`)
+    #[arg(long)]
+    pub memory: Option<String>,
+    /// Minimum spliced+unspliced molecules for a cell to reach the output;
+    /// 0 keeps every cell. Ignored when a barcode whitelist applies
+    #[arg(long)]
+    pub min_molecules: Option<u32>,
+    /// Keep the barcode alone as the cell identifier
+    #[arg(long)]
+    pub no_sample_prefix: bool,
+}
+
+/// Parses a `--memory` value: a plain number is MiB, a `K`/`M`/`G`/`T` suffix
+/// scales to binary units. Rejects unknown suffixes rather than guessing.
+pub fn parse_memory(value: &str) -> anyhow::Result<usize> {
+    let trimmed = value.trim();
+    let (digits, unit) = trimmed.split_at(
+        trimmed
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(trimmed.len()),
+    );
+    let base: usize = digits
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid memory value: {value}"))?;
+    let multiplier = match unit.to_ascii_uppercase().as_str() {
+        "" | "M" | "MB" | "MIB" => 1024 * 1024,
+        "K" | "KB" | "KIB" => 1024,
+        "G" | "GB" | "GIB" => 1024 * 1024 * 1024,
+        "T" | "TB" | "TIB" => 1024 * 1024 * 1024 * 1024,
+        _ => anyhow::bail!("invalid memory unit in {value}; use K, M, G or T"),
+    };
+    Ok(base.saturating_mul(multiplier) / (1024 * 1024))
 }
 
 /// Quantifies RNA molecules from a 10x Chromium sample.
@@ -72,6 +112,46 @@ pub struct Run10xArgs {
 pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
     let sf = Path::new(&args.samplefolder);
 
+    // An explicit `--output sample.h5ad` selects the format and output folder,
+    // which is the documented form for both 10x and BD Rhapsody commands.
+    let mut output_format = args.output_format.clone();
+    let (outputfolder, sampleid) = match args.output.as_deref() {
+        Some(o) if o != "-" => {
+            let path = Path::new(o);
+            let folder = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_string_lossy()
+                .to_string();
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| {
+                    sf.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                });
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                output_format = ext.to_string();
+            }
+            (Some(folder), Some(stem))
+        }
+        _ => (None, None),
+    };
+
+    let mut counting = crate::commands::run::CountingOptions::default();
+    counting.count_threads = args.threads.unwrap_or(counting.count_threads);
+    counting.count_memory_mb = args
+        .memory
+        .as_deref()
+        .map(parse_memory)
+        .transpose()?
+        .unwrap_or(counting.count_memory_mb);
+    counting.min_molecules = args.min_molecules.unwrap_or(counting.min_molecules);
+    counting.no_sample_prefix = args.no_sample_prefix;
+
     // Check cellranger completion log
     let log_path = sf.join("_log");
     if !log_path.exists() {
@@ -89,20 +169,22 @@ pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
         .to_string_lossy()
         .to_string();
     let bcfile = find_barcodes_file(sf)?;
-    let outputfolder = sf.join("velocyto").to_string_lossy().to_string();
-    let sampleid = sf
-        .file_name()
-        .map(|n| {
-            n.to_string_lossy()
-                .trim_end_matches('/')
-                .trim_end_matches('\\')
-                .to_string()
-        })
-        .unwrap_or_else(|| "sample".to_string());
+    let outputfolder =
+        outputfolder.unwrap_or_else(|| sf.join("velocyto").to_string_lossy().to_string());
+    let sampleid = sampleid.unwrap_or_else(|| {
+        sf.file_name()
+            .map(|n| {
+                n.to_string_lossy()
+                    .trim_end_matches('/')
+                    .trim_end_matches('\\')
+                    .to_string()
+            })
+            .unwrap_or_else(|| "sample".to_string())
+    });
 
     // Abort if any output we are about to write already exists.
     for ext in ["loom", "h5ad"] {
-        let want = match (ext, args.output_format.as_str()) {
+        let want = match (ext, output_format.as_str()) {
             ("loom", "loom" | "both") => true,
             ("h5ad", "h5ad" | "both") => true,
             _ => false,
@@ -119,27 +201,72 @@ pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
     // Note: Python also loads tsne/clusters files into additional_ca (_X, _Y, Clusters).
     // hdf5-pure-rust does not support float array attrs; those are omitted here.
 
-    run_inner(
+    run10x_with_options(
         &[bamfile],
         &args.gtffile,
         Some(&bcfile),
         Some(&outputfolder),
         Some(&sampleid),
         args.mask.as_deref(),
-        false,
         &args.logic,
-        false,
-        "no",
         args.multimap,
         args.samtools_threads,
         args.samtools_memory,
         &args.dump,
         &args.dtype,
-        &[],
         args.cb_tag.as_deref(),
         args.ub_tag.as_deref(),
+        &output_format,
+        &counting,
+    )
+}
+
+/// Shared 10x entry point: delegates to [`super::run::run_inner`] with the
+/// 10x Chromium conventions (no sample demultiplexing, string cell barcodes,
+/// no putative-cell tag).
+fn run10x_with_options(
+    bamfile: &[String],
+    gtffile: &str,
+    bcfile: Option<&str>,
+    outputfolder: Option<&str>,
+    sampleid: Option<&str>,
+    mask: Option<&str>,
+    logic: &str,
+    multimap: bool,
+    samtools_threads: usize,
+    samtools_memory: usize,
+    dump: &str,
+    dtype: &str,
+    cb_tag: Option<&str>,
+    ub_tag: Option<&str>,
+    output_format: &str,
+    counting: &crate::commands::run::CountingOptions,
+) -> anyhow::Result<()> {
+    crate::commands::run::run_inner_with_options(
+        bamfile,
+        gtffile,
+        bcfile,
+        outputfolder,
+        sampleid,
+        mask,
+        false,
+        logic,
+        false,
+        "no",
+        multimap,
+        samtools_threads,
+        samtools_memory,
+        dump,
+        dtype,
+        &[],
+        cb_tag,
+        ub_tag,
         None,
-        &args.output_format,
+        output_format,
+        false,
+        None,
+        counting,
+        &mut None,
     )
 }
 

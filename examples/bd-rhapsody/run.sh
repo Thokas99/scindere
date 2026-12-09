@@ -2,15 +2,13 @@
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
-  printf 'Usage: %s BIOPRODUCT.bam RSEC_MEX.zip GENES.gtf\n' "$0" >&2
+  printf 'Usage: %s BD_SAMPLE_DIR GENES.gtf OUTPUT.h5ad\n' "$0" >&2
   exit 64
 fi
 
-bam=$1
-mex=$2
-gtf=$3
-tmpdir=$(mktemp -d)
-trap 'rm -rf "$tmpdir"' EXIT
-
-unzip -p "$mex" barcodes.tsv.gz > "$tmpdir/barcodes.tsv.gz"
-scindere run "$bam" "$gtf" --bcfile "$tmpdir/barcodes.tsv.gz" --cb-tag CB --ub-tag MA --outputfolder results
+# `runbd` discovers the [sample]_Bioproduct.bam and, when present, the
+# putative-cell barcodes in [sample]_RSEC_MolsPerCell_MEX.zip, and applies the
+# BD Rhapsody conventions (integer CB labels, MA molecular identifiers, CN
+# putative cells). Add `--min-molecules 0` to keep every cell and
+# `--no-sample-prefix` to preserve the native cell-label index as the CellID.
+scindere runbd "$1" --gtf "$2" --output "$3"

@@ -25,3 +25,44 @@ fn cli_reports_initial_development_version() {
         "scindere 0.1.0"
     );
 }
+
+#[test]
+fn cli_exposes_runbd_and_inspect_commands() {
+    let binary = env!("CARGO_BIN_EXE_scindere");
+    let help_of = |command: &str| {
+        let output = Command::new(binary)
+            .arg(command)
+            .arg("--help")
+            .output()
+            .unwrap_or_else(|e| panic!("run {command} help: {e}"));
+        assert!(output.status.success(), "{command} help failed");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // `runbd` accepts the GTF both positionally and as a flag.
+    let bd_help = help_of("runbd");
+    assert!(bd_help.contains("--gtf"), "runbd help lacks --gtf");
+    // `inspect` inspects a BAM without counting it.
+    let inspect_help = help_of("inspect");
+    assert!(
+        inspect_help.contains("BAM file to inspect") || inspect_help.contains("bamfile"),
+        "inspect help lacks the BAM input"
+    );
+    // The generic `run` command accepts both the existing and the documented tag
+    // flag spellings; aliases do not appear in `--help`, so prove them by parsing.
+    // Run in a temp cwd because the sorter writes its lock next to the input.
+    for tags in [["--cb-tag", "CB"], ["--cell-tag", "CB"]] {
+        let scratch = tempfile::tempdir().unwrap();
+        let output = Command::new(binary)
+            .current_dir(scratch.path())
+            .args(["run", "nonexistent.bam", "nonexistent.gtf"])
+            .args(tags)
+            .args(["--ub-tag", "UB"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !stderr.contains("unexpected argument"),
+            "{tags:?} was not accepted: {stderr}"
+        );
+    }
+}

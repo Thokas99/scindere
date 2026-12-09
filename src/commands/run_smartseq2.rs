@@ -75,5 +75,7 @@ pub fn run_smartseq2(args: RunSmartseq2Args) -> anyhow::Result<()> {
         None,
         None,
         &args.output_format,
+        false,
+        None,
     )
 }

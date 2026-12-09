@@ -9,13 +9,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) const INPUT_FILTERS: [&str; 11] = [
+pub(crate) const INPUT_FILTERS: [&str; 12] = [
     "unmapped",
     "multimapping_disabled",
     "invalid_cell_barcode",
     "invalid_umi",
     "missing_sample_tag",
     "barcode_not_whitelisted",
+    "not_putative_cell",
     "missing_reference_id",
     "reference_not_in_header",
     "missing_alignment_position",
@@ -51,6 +52,8 @@ pub(crate) enum InputFilter {
     InvalidUmi,
     MissingSampleTag,
     BarcodeNotWhitelisted,
+    /// BD Rhapsody `CN` tag: invalid cell label or noise cell
+    NotPutativeCell,
     MissingReferenceId,
     ReferenceNotInHeader,
     MissingAlignmentPosition,
@@ -876,6 +879,7 @@ mod tests {
             InputFilter::InvalidUmi,
             InputFilter::MissingSampleTag,
             InputFilter::BarcodeNotWhitelisted,
+            InputFilter::NotPutativeCell,
             InputFilter::MissingReferenceId,
             InputFilter::ReferenceNotInHeader,
             InputFilter::MissingAlignmentPosition,

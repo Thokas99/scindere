@@ -2,15 +2,17 @@
 
 Scindere reads position-sorted BAM alignments and a GTF from the same genome
 reference. The generic `run` command accepts one or more BAM files; specialized
-subcommands locate or interpret platform-specific inputs.
+subcommands locate or interpret platform-specific inputs. The `inspect`
+command reports which conventions a BAM uses without counting it.
 
 | Workflow | Command | Main inputs |
 |---|---|---|
 | Generic BAM | `run` | BAM file(s), GTF and optional barcode whitelist |
 | 10x Genomics | `run10x` | Cell Ranger sample folder and GTF |
-| BD Rhapsody WTA | `run` | Bioproduct BAM, RSEC MEX archive and GTF |
+| BD Rhapsody WTA | `runbd` | Bioproduct BAM or pipeline folder, GTF |
 | DropEst | `run-dropest` | DropEst-preprocessed BAM and GTF |
 | Smart-seq2 | `run-smartseq2` | One position-sorted BAM per cell; no UMI counting |
+| Any BAM | `inspect` | One position-sorted BAM (read-only inspection) |
 
 ## Generic BAM
 
@@ -41,15 +43,46 @@ scindere run10x /data/cellranger/sample \
 
 The default output folder is `<sample-folder>/velocyto` for compatibility.
 Use the generic `run` command when you need to choose a custom output folder.
+Molecular identifiers are the corrected `UB` tag; a read without it is reported
+as an input filter rather than counted.
 See the [10x example](https://github.com/Thokas99/scindere/blob/main/examples/10x/run.sh).
 
 ## BD Rhapsody WTA
 
-Use the Bioproduct BAM, RSEC molecule MEX archive and GTF from the aligned
-reference. The [BD Rhapsody example](https://github.com/Thokas99/scindere/blob/main/examples/bd-rhapsody/run.sh)
-extracts the filtered barcode member and uses the BD barcode and UMI tags
-`CB` and `MA`. For a multi-sample BAM with sample identities in `ST`, add
-`--sample-tag ST` to the generic command.
+Pass a `[sample]_Bioproduct.bam` file or the folder that contains it, plus the
+matching GTF. `runbd` applies the platform's documented conventions: the cell
+barcode is an integer cell-label index (`CB`), molecular identifiers are
+RSEC-adjusted (`MA`), and only putative cells (`CN:Z:T`) are counted. The raw
+`MR` sequence is never used as a fallback, so a read without `MA` is reported as
+an input filter instead of being counted.
+
+~~~sh
+# Folder input: discovers the Bioproduct BAM, the RSEC barcode whitelist and
+# the sample name
+scindere runbd /data/bd/sample --gtf genes.gtf
+
+# Explicit BAM input with count controls
+scindere runbd sample_Bioproduct.bam --gtf genes.gtf \
+  --threads 16 --memory 32G --output sample.h5ad
+~~~
+
+The whitelist is read from `[sample]_RSEC_MolsPerCell_MEX.zip` (`barcodes.tsv`
+holds integer cell-label indexes) when present; pass `--bcfile` to override it.
+Use `--sample-tag ST` only for a multi-sample BAM, since single-sample
+Bioproduct BAMs carry no `ST` tag. Cell identifiers keep the integer label,
+for example `<sampleid>:1`.
+
+## Inspecting a BAM
+
+`inspect` samples the first records of a position-sorted BAM and reports the
+technology, the cell and UMI tags, whether cell labels are integers, how many
+reads come from putative cells, and how many carry a sample tag:
+
+~~~sh
+scindere inspect sample.bam
+~~~
+
+Use it to choose a command before counting; it writes no output files.
 
 ## DropEst and Smart-seq2
 

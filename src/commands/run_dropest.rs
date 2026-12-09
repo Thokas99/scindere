@@ -120,5 +120,7 @@ pub fn run_dropest(args: RunDropestArgs) -> anyhow::Result<()> {
         None,
         None,
         &args.output_format,
+        false,
+        None,
     )
 }

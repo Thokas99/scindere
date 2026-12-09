@@ -2,9 +2,16 @@
 
 ## Unreleased
 
-- Reorganize user and developer documentation.
-- Add Scindere SVG identity, workflow diagram, categorized workflow examples and GitHub issue forms.
-- Align Cargo metadata and CI checks with the unpublished development project.
+- Add the `runbd` command for BD Rhapsody WTA: integer `CB` cell-label indexes, RSEC-adjusted `MA` molecular identifiers, `CN` putative-cell filtering, and discovery of the Bioproduct BAM and RSEC barcode whitelist from a pipeline folder.
+- Expose the inherited minimum-molecule cell filter through `--min-molecules` (default 80; `0` keeps every cell) on `run`, `run10x` and `runbd`, with whitelist runs unaffected.
+- Add `--no-sample-prefix` so cell identifiers keep the native barcode; exports fail when two samples would then share an identifier.
+- Record `min_molecules` and the identifier style in checkpoint settings, so a resumed run must match them.
+- Report the inherited low-molecule cell filter in diagnostics as `output_cells_filtered_low_counts`.
+- Treat BD Rhapsody `MA` and 10x `UB` as the molecular-identifier tags for their commands, with no fallback to the raw `MR`/`UR` sequences; a read lacking the corrected tag is reported as `invalid_umi`.
+- Add the `inspect` command, reporting a BAM's technology, cell and UMI tags, integer cell labels, putative-cell and sample-tag usage.
+- Add `--cell-tag`/`--umi-tag` aliases and `--threads`/`--memory`/`--output` to the generic `run` command, and `--threads`/`--memory`/`--output` to `run10x`.
+- Treat a bare whitelist barcode (including BD Rhapsody's integer index) as carrying no GEM-group suffix.
+- Add technology regressions covering 10x and BD barcode extraction, UMI handling, cell filtering, count conservation and AnnData interoperability.
 
 ## Scindere 0.1.0 — initial development
 

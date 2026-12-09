@@ -57,7 +57,16 @@ pub struct Metadata {
     pub genes: Vec<Gene>,
     pub inputs: Vec<InputIdentity>,
     pub settings: String,
+    /// False when the run keeps native barcode identifiers, so cell IDs are the
+    /// barcode itself rather than `{sample}:{barcode}`.
+    #[serde(default = "default_sample_prefix")]
+    pub sample_prefix: bool,
 }
+
+fn default_sample_prefix() -> bool {
+    true
+}
+
 impl Metadata {
     pub fn from_counter(
         counter: &crate::counter::ExInCounter,
@@ -90,6 +99,7 @@ impl Metadata {
             sample: counter.sampleid.clone(),
             gem,
             dtype: counter.loom_numeric_dtype.clone(),
+            sample_prefix: counter.sample_prefix,
             layers,
             genes: genes
                 .into_iter()
@@ -99,9 +109,18 @@ impl Metadata {
             settings,
         })
     }
+    /// Builds the public cell identifier for one counting key `{sample}|{bc}`.
+    ///
+    /// With `sample_prefix` the identifier names the sample of origin
+    /// (`{sampleid}_{sample}:{bc}` or `{sampleid}:{bc}`); without it, the
+    /// native barcode is preserved (`{bc}`). Collisions are impossible either
+    /// way: the counting key keeps the sample, so two barcodes that match only
+    /// after dropping the prefix still yield distinct identifiers.
     pub fn cell_id(&self, key: &str) -> (String, String) {
         let (sample, bc) = key.split_once('|').unwrap_or(("", key));
-        let id = if sample.is_empty() {
+        let id = if !self.sample_prefix {
+            format!("{bc}{}", self.gem)
+        } else if sample.is_empty() {
             format!("{}:{bc}{}", self.sample, self.gem)
         } else {
             format!("{}_{sample}:{bc}{}", self.sample, self.gem)
@@ -131,6 +150,7 @@ impl Metadata {
                 modified_ns: 0,
             }],
             settings: "test".into(),
+            sample_prefix: true,
         }
     }
 }

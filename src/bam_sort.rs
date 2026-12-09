@@ -84,14 +84,21 @@ enum SortKey {
 }
 
 /// Extract the sort key from a record. Keys on the raw tag bytes (no UTF-8
-/// assumption); a `Character`-typed tag is treated as a one-byte key.
+/// assumption); a `Character`-typed tag is treated as a one-byte key, and an
+/// integer-typed tag (BD Rhapsody's `CB` cell-label index) uses its decimal
+/// form so numerically equal labels group together.
 fn extract_key(record: &RecordBuf, tag: &Tag) -> SortKey {
+    use noodles_sam::alignment::record_buf::data::field::value::Value::*;
     match record.data().get(tag) {
-        Some(Value::String(s)) => {
-            let bytes: &[u8] = s.as_ref();
-            SortKey::Present(bytes.to_vec())
-        }
-        Some(Value::Character(c)) => SortKey::Present(vec![*c]),
+        Some(String(s)) => SortKey::Present(s.to_vec()),
+        Some(Character(c)) => SortKey::Present(vec![*c]),
+        Some(Hex(s)) => SortKey::Present(s.to_vec()),
+        Some(Int8(v)) => SortKey::Present(v.to_string().into_bytes()),
+        Some(UInt8(v)) => SortKey::Present(v.to_string().into_bytes()),
+        Some(Int16(v)) => SortKey::Present(v.to_string().into_bytes()),
+        Some(UInt16(v)) => SortKey::Present(v.to_string().into_bytes()),
+        Some(Int32(v)) => SortKey::Present(v.to_string().into_bytes()),
+        Some(UInt32(v)) => SortKey::Present(v.to_string().into_bytes()),
         _ => SortKey::Missing,
     }
 }
@@ -120,6 +127,7 @@ fn record_footprint(record: &RecordBuf, tag: &Tag) -> usize {
     let key = match record.data().get(tag) {
         Some(Value::String(s)) => s.len(),
         Some(Value::Character(_)) => 1,
+        Some(v) if v.as_int().is_some() => 8,
         _ => 0,
     };
     512usize

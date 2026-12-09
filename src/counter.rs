@@ -57,6 +57,19 @@ pub struct ExInCounter {
     /// `Some`, reads are demultiplexed so the cell identity becomes
     /// `(sample, barcode)`; when `None`, behaviour is single-sample (unchanged).
     pub sample_tag: Option<String>,
+    /// True when the cell-barcode tag holds an integer cell-label index
+    /// (BD Rhapsody `CB`) rather than a nucleotide sequence.
+    pub cb_is_integer: bool,
+    /// BAM tag whose `T`/`x` value marks a putative cell (BD Rhapsody `CN`).
+    /// `None` when no such filter applies, which keeps all observed barcodes.
+    pub putative_cell_tag: Option<String>,
+    /// Spliced+unspliced molecules a cell must have to reach the output.
+    /// `0` keeps every cell, which also disables barcode-collision checks
+    /// between cells that differ only by their sample prefix.
+    pub min_molecules: u32,
+    /// When true, cell identifiers are `sampleid:sample:bc`-style; when false,
+    /// the barcode alone identifies the cell.
+    pub sample_prefix: bool,
     /// Flat global TranscriptModel list, built by build_feature_indexes
     pub tms_flat: Vec<TranscriptModel>,
     /// chromstrand → FeatureIndex, built once by build_feature_indexes / mark_up_introns
@@ -281,6 +294,10 @@ impl ExInCounter {
             cellbarcode_str: "CB".to_string(),
             umibarcode_str: "UB".to_string(),
             sample_tag: None,
+            cb_is_integer: false,
+            putative_cell_tag: None,
+            min_molecules: 80,
+            sample_prefix: true,
             tms_flat: Vec::new(),
             feature_indexes: HashMap::new(),
             mask_indexes: HashMap::new(),
@@ -398,6 +415,10 @@ impl ExInCounter {
     }
 
     /// Python: _normal_cell_barcode_get
+    ///
+    /// The BD Rhapsody `CB` tag is an integer cell-label index (1-384**3), so
+    /// with `cb_is_integer` the decimal form of that index is the barcode;
+    /// otherwise the tag holds a nucleotide string.
     #[cfg(feature = "bam")]
     fn normal_cell_barcode_get(&self, read: &Record) -> anyhow::Result<String> {
         let cb_tag: [u8; 2] = self
@@ -410,8 +431,41 @@ impl ExInCounter {
             .get(&cb_tag)
             .ok_or_else(|| anyhow::anyhow!("CB tag {} missing", self.cellbarcode_str))?
             .map_err(|e| anyhow::anyhow!("CB tag {} read error: {e}", self.cellbarcode_str))?;
+        if self.cb_is_integer {
+            let index = tag.as_int().with_context(|| {
+                format!(
+                    "CB tag {} is not an integer cell-label index",
+                    self.cellbarcode_str
+                )
+            })?;
+            anyhow::ensure!(
+                index > 0,
+                "CB tag {} is 0: no cell label detected",
+                self.cellbarcode_str
+            );
+            return Ok(index.to_string());
+        }
         let full = aux_to_string(tag);
         Ok(full.split('-').next().unwrap_or(&full).to_string())
+    }
+
+    /// Reads that do not come from a putative cell (BD Rhapsody `CN` tag is
+    /// `x`) are dropped before a molecule is formed.
+    #[cfg(feature = "bam")]
+    fn putative_cell(&self, read: &Record) -> anyhow::Result<bool> {
+        let Some(tag) = &self.putative_cell_tag else {
+            return Ok(true);
+        };
+        let cn_tag: [u8; 2] = tag
+            .as_bytes()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Putative-cell tag {tag} must be 2 chars"))?;
+        let value = read
+            .data()
+            .get(&cn_tag)
+            .ok_or_else(|| anyhow::anyhow!("Putative-cell tag {tag} missing"))?
+            .map_err(|e| anyhow::anyhow!("Putative-cell tag {tag} read error: {e}"))?;
+        Ok(aux_to_string(value) == "T")
     }
 
     // ── BAM peek ─────────────────────────────────────────────────────────────
@@ -1149,17 +1203,30 @@ impl ExInCounter {
             {
                 continue;
             }
+            if !self.putative_cell(&rec)? {
+                continue;
+            }
             if self.filter_mode {
                 let cb_tag: [u8; 2] = self.cellbarcode_str.as_bytes().try_into().map_err(|_| {
                     anyhow::anyhow!("CB tag {} must be 2 chars", self.cellbarcode_str)
                 })?;
-                let bc_raw = rec
-                    .data()
-                    .get(&cb_tag)
-                    .and_then(|r| r.ok())
-                    .map(aux_to_string)
-                    .unwrap_or_default();
-                let bc = bc_raw.split('-').next().unwrap_or("").to_string();
+                let tag = match rec.data().get(&cb_tag).and_then(|r| r.ok()) {
+                    Some(tag) => tag,
+                    None => continue,
+                };
+                let bc = if self.cb_is_integer {
+                    tag.as_int()
+                        .with_context(|| {
+                            format!(
+                                "CB tag {} is not an integer cell-label index",
+                                self.cellbarcode_str
+                            )
+                        })?
+                        .to_string()
+                } else {
+                    let bc_raw = aux_to_string(tag);
+                    bc_raw.split('-').next().unwrap_or("").to_string()
+                };
                 if !self.valid_bcset.contains(&bc) {
                     continue;
                 }
@@ -1656,6 +1723,15 @@ impl ExInCounter {
                             continue;
                         }
                     };
+                    // BD Rhapsody putative cells: `CN` = `T` marks a putative
+                    // cell, `x` an invalid cell label or a noise cell. With no
+                    // such tag configured this is a no-op.
+                    if !self.putative_cell(&rec)? {
+                        let sample = diagnostics_sample(self, &rec);
+                        pending_diagnostics
+                            .input_filtered(sample.as_deref(), InputFilter::NotPutativeCell)?;
+                        continue;
+                    }
                     // Sample demultiplexing (e.g. BD Rhapsody `ST`). When no
                     // sample tag is configured, or the read lacks it, `sample`
                     // is the empty string and the cell identity collapses to the
@@ -2073,6 +2149,10 @@ impl ExInCounter {
         if self.filter_mode {
             return Ok(());
         }
+        let threshold = self.min_molecules;
+        if threshold == 0 {
+            return Ok(());
+        }
         let spliced = layers
             .get("spliced")
             .map(|array| array.sum_axis(ndarray::Axis(0)));
@@ -2085,10 +2165,12 @@ impl ExInCounter {
             (None, Some(u)) => u,
             (None, None) => ndarray::Array1::zeros(cells.len()),
         };
-        let keep: Vec<bool> = totals.iter().map(|&value| value > 80).collect();
+        // A cell passes when it exceeds the threshold, so `--min-molecules 0`
+        // keeps every cell and the boundary value itself is excluded.
+        let keep: Vec<bool> = totals.iter().map(|&value| value > threshold).collect();
         let n_kept = keep.iter().filter(|&&value| value).count();
         debug!(
-            "{} of {} barcodes pass >80 count threshold",
+            "{} of {} barcodes pass >{threshold} count threshold",
             n_kept,
             cells.len()
         );

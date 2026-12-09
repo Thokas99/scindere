@@ -25,8 +25,9 @@ analysis but does not infer velocity; molecule classification follows velocyto.
 - **Recoverable execution:** resumes validated checkpoints and exports completed runs without source alignments.
 - **Scientific diagnostics:** writes checkpoint-backed, reconciled molecule accounting and versioned H5AD/Loom provenance.
 - **Efficient storage:** commits compressed sparse count shards and streams them to output.
-- **Platform flexibility:** generic BAM, 10x Genomics, BD Rhapsody, DropEst and Smart-seq2 workflows.
+- **Platform flexibility:** generic BAM, 10x Genomics, BD Rhapsody WTA, DropEst and Smart-seq2 workflows.
 - **Interoperability:** H5AD or Loom output with separate spliced, unspliced and ambiguous layers.
+- **Inspectable inputs:** `inspect` reports the conventions a BAM uses before counting it.
 - **HPC readiness:** Slurm and Apptainer examples, telemetry and scheduler-aware memory controls.
 
 The `--count-memory-mb` option caps estimated counting components, not total
@@ -53,19 +54,43 @@ scindere --version
 
 ## Quick start
 
-For a BAM with cell barcodes in `CB` and UMIs in `UB`:
+Inspect a BAM's conventions, then count with the matching command. `runbd`
+covers BD Rhapsody WTA, `run10x` CellRanger output, and `run` any other
+position-sorted BAM whose cell and UMI tags you pass explicitly:
 
 ~~~sh
-scindere run sample.bam genes.gtf \
-  --bcfile barcodes.tsv \
-  --cb-tag CB --ub-tag UB \
-  --sampleid sample \
-  --outputfolder results
+scindere inspect sample.bam
 ~~~
 
-The run writes `results/sample.h5ad` and retains a resumable
-`results/sample.counts` checkpoint. Find [quick-start, workflow and recovery
-guides](https://thokas99.github.io/scindere/).
+~~~sh
+# BD Rhapsody WTA: integer `CB` labels, RSEC-adjusted `MA` UMIs, `CN` cells
+scindere runbd sample/ --gtf genes.gtf
+scindere runbd sample.bam --gtf genes.gtf --threads 16 --memory 32G --output sample.h5ad
+
+# Keep every cell and the platform's own cell identifier
+scindere runbd sample/ --gtf genes.gtf --min-molecules 0 --no-sample-prefix
+
+# 10x Genomics CellRanger sample folder
+scindere run10x sample/ --gtf genes.gtf
+
+# Generic BAM with explicit tags
+scindere run sample.bam --gtf genes.gtf --cell-tag CB --umi-tag MA
+~~~
+
+Every command writes `sample.h5ad` (or `.loom` with `--output-format loom`) and
+retains a resumable `sample.counts` checkpoint. The H5AD layers read directly
+through AnnData:
+
+```python
+import scanpy as sc
+
+adata = sc.read_h5ad("sample.h5ad")
+adata.layers["spliced"]
+adata.layers["unspliced"]
+adata.layers["ambiguous"]
+```
+
+Find [quick-start, workflow and recovery guides](https://thokas99.github.io/scindere/).
 
 ## Benchmarks
 

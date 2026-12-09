@@ -47,6 +47,7 @@ fn main() -> Result<()> {
             modified_ns: 0,
         }],
         settings: format!("synthetic cells={cells} genes={genes} nonzeros_per_layer_per_cell=1"),
+        sample_prefix: true,
     };
     let mut counter = ExInCounter::new(
         "synthetic".into(),

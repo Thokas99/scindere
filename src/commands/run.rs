@@ -17,7 +17,17 @@ use crate::logic::logic_from_name;
 use crate::resource_budget::ResourceBudget;
 use crate::telemetry::Telemetry;
 
-#[derive(Args)]
+#[derive(Args, Default)]
+pub struct TechnologyOptions {
+    /// Treat the cell-barcode tag as an integer cell-label index (BD Rhapsody)
+    #[arg(long, default_value_t = false)]
+    pub cb_is_integer: bool,
+    /// BAM tag marking a putative cell by its `T`/`x` value (BD Rhapsody `CN`)
+    #[arg(long)]
+    pub putative_cell_tag: Option<String>,
+}
+
+#[derive(Args, Clone)]
 pub struct CountingOptions {
     /// Persistent count checkpoint directory (default: OUTPUT/SAMPLE.counts)
     #[arg(long, conflicts_with = "resume_from")]
@@ -34,6 +44,14 @@ pub struct CountingOptions {
     /// Number of parallel barcode-counting workers
     #[arg(long, default_value_t = 1)]
     pub count_threads: usize,
+    /// Minimum spliced+unspliced molecules for a cell to reach the output.
+    /// 0 keeps every cell. Ignored when a barcode whitelist is supplied
+    #[arg(long, default_value_t = 80)]
+    pub min_molecules: u32,
+    /// Keep the barcode alone as the cell identifier instead of prefixing it
+    /// with the sample name
+    #[arg(long, default_value_t = false)]
+    pub no_sample_prefix: bool,
     /// Append structured phase and progress events to this JSONL file
     #[arg(long, value_name = "PATH")]
     pub telemetry_jsonl: Option<std::path::PathBuf>,
@@ -46,6 +64,8 @@ impl Default for CountingOptions {
             cell_batch_size: 100,
             count_memory_mb: 512,
             count_threads: 1,
+            min_molecules: 80,
+            no_sample_prefix: false,
             telemetry_jsonl: None,
         }
     }
@@ -60,6 +80,8 @@ impl Default for CountingOptions {
 pub struct RunArgs {
     #[command(flatten)]
     pub counting: CountingOptions,
+    #[command(flatten)]
+    pub technology: TechnologyOptions,
     /// Enable verbose (debug) logging
     #[arg(short, long)]
     pub verbose: bool,
@@ -116,10 +138,10 @@ pub struct RunArgs {
     #[arg(short = 'd', long, default_value = "0")]
     pub dump: String,
     /// BAM tag for cell barcode (overrides auto-detection; e.g. `CB` or `XC`)
-    #[arg(long)]
+    #[arg(long = "cb-tag", alias = "cell-tag", alias = "cb")]
     pub cb_tag: Option<String>,
     /// BAM tag for UMI barcode (overrides auto-detection; e.g. `UB` or `XM`)
-    #[arg(long)]
+    #[arg(long = "ub-tag", alias = "umi-tag", alias = "ub")]
     pub ub_tag: Option<String>,
     /// BAM tag carrying the sample identity for demultiplexing a multi-sample
     /// BAM in place (e.g. BD Rhapsody `ST`). When set, the cell identity becomes
@@ -127,6 +149,16 @@ pub struct RunArgs {
     /// and a `SampleID` column attribute is added. Omit for single-sample BAMs.
     #[arg(long)]
     pub sample_tag: Option<String>,
+    /// Output file path (e.g. `sample.h5ad`); its extension selects the format
+    #[arg(long)]
+    pub output: Option<String>,
+    /// Parallel barcode-counting workers (alias of `--count-threads`)
+    #[arg(long)]
+    pub threads: Option<usize>,
+    /// Counting memory ceiling; accepts `32G`, `512M` or a plain MiB number
+    /// (alias of `--count-memory-mb`)
+    #[arg(long)]
+    pub memory: Option<String>,
 }
 
 /// Quantifies RNA molecules from generic BAM input.
@@ -139,12 +171,42 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
         .as_deref()
         .map(Telemetry::open)
         .transpose()?;
+    // `--output sample.h5ad` selects both the format and the output folder.
+    let mut output_format = args.output_format.clone();
+    let (outputfolder, sampleid) = match args.output.as_deref() {
+        Some(o) if o != "-" => {
+            let path = std::path::Path::new(o);
+            let folder = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .to_string_lossy()
+                .to_string();
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                output_format = ext.to_string();
+            }
+            (Some(folder), Some(stem))
+        }
+        _ => (args.outputfolder.clone(), args.sampleid.clone()),
+    };
+    let mut counting = args.counting.clone();
+    counting.count_threads = args.threads.unwrap_or(counting.count_threads);
+    counting.count_memory_mb = args
+        .memory
+        .as_deref()
+        .map(crate::commands::run10x::parse_memory)
+        .transpose()?
+        .unwrap_or(counting.count_memory_mb);
     let result = run_inner_with_options(
         &args.bamfile,
         &args.gtffile,
         args.bcfile.as_deref(),
-        args.outputfolder.as_deref(),
-        args.sampleid.as_deref(),
+        outputfolder.as_deref(),
+        sampleid.as_deref(),
         args.mask.as_deref(),
         args.onefilepercell,
         &args.logic,
@@ -159,8 +221,10 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
         args.cb_tag.as_deref(),
         args.ub_tag.as_deref(),
         args.sample_tag.as_deref(),
-        &args.output_format,
-        &args.counting,
+        &output_format,
+        args.technology.cb_is_integer,
+        args.technology.putative_cell_tag.as_deref(),
+        &counting,
         &mut telemetry,
     );
     if let Err(error) = &result {
@@ -249,6 +313,8 @@ pub fn run_inner(
     ub_tag: Option<&str>,
     sample_tag: Option<&str>,
     output_format: &str,
+    cb_is_integer: bool,
+    putative_cell_tag: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut telemetry = None;
     run_inner_with_options(
@@ -272,6 +338,8 @@ pub fn run_inner(
         ub_tag,
         sample_tag,
         output_format,
+        cb_is_integer,
+        putative_cell_tag,
         &CountingOptions::default(),
         &mut telemetry,
     )
@@ -279,7 +347,7 @@ pub fn run_inner(
 
 #[cfg(feature = "bam")]
 #[allow(clippy::too_many_arguments)]
-fn run_inner_with_options(
+pub(crate) fn run_inner_with_options(
     bamfile: &[String],
     gtffile: &str,
     bcfile: Option<&str>,
@@ -300,6 +368,8 @@ fn run_inner_with_options(
     ub_tag: Option<&str>,
     sample_tag: Option<&str>,
     output_format: &str,
+    cb_is_integer: bool,
+    putative_cell_tag: Option<&str>,
     counting: &CountingOptions,
     telemetry: &mut Option<Telemetry>,
 ) -> anyhow::Result<()> {
@@ -391,13 +461,19 @@ fn run_inner_with_options(
             fs::read_to_string(bc_path).with_context(|| format!("Reading {bc_path}"))?
         };
         let bcs: Vec<String> = content.split_whitespace().map(|s| s.to_string()).collect();
+        // A GEM group suffix exists only when the whitelist actually spells
+        // `BARCODE-N`; a bare barcode (including BD Rhapsody's integer
+        // cell-label index) carries no suffix, so none is appended to CellIDs.
         let gem_grp_val = {
-            let suffixes: HashSet<&str> =
-                bcs.iter().filter_map(|bc| bc.split('-').last()).collect();
-            if suffixes.len() == 1 {
-                format!("-{}", bcs[0].split('-').last().unwrap_or("1"))
-            } else {
-                "x".to_string()
+            let suffixes: HashSet<&str> = bcs
+                .iter()
+                .filter(|bc| bc.contains('-'))
+                .map(|bc| bc.split('-').last().unwrap_or(bc.as_str()))
+                .collect();
+            match suffixes.len() {
+                0 => String::new(),
+                1 => format!("-{}", suffixes.iter().next().unwrap()),
+                _ => "x".to_string(),
             }
         };
         let bcset: HashSet<String> = bcs
@@ -458,6 +534,25 @@ fn run_inner_with_options(
     if let Some(st) = sample_tag {
         log::info!("Sample demultiplexing enabled on BAM tag '{st}'");
         exincounter.sample_tag = Some(st.to_string());
+    }
+    if cb_is_integer {
+        log::info!(
+            "Cell barcode tag '{}' treated as an integer cell-label index",
+            exincounter.cellbarcode_str
+        );
+        exincounter.cb_is_integer = true;
+    }
+    if let Some(cn) = putative_cell_tag {
+        log::info!("Putative-cell filtering enabled on BAM tag '{cn}'");
+        exincounter.putative_cell_tag = Some(cn.to_string());
+    }
+    exincounter.min_molecules = counting.min_molecules;
+    exincounter.sample_prefix = !counting.no_sample_prefix;
+    if counting.min_molecules == 0 {
+        log::info!("Minimum-molecule cell filtering disabled");
+    }
+    if counting.no_sample_prefix {
+        log::info!("Cell identifiers keep the native barcode");
     }
     telemetry_phase(telemetry, "input_setup", &mut phase_started)?;
 
@@ -582,6 +677,10 @@ fn run_inner_with_options(
         &exincounter.cellbarcode_str,
         &exincounter.umibarcode_str,
         sample_tag,
+        cb_is_integer,
+        putative_cell_tag.unwrap_or(""),
+        counting.min_molecules,
+        !counting.no_sample_prefix,
         provenance,
     ))?;
     let gem = if exincounter.filter_mode {
@@ -753,16 +852,18 @@ pub fn run_inner(
     _dump: &str,
     _loom_numeric_dtype: &str,
     _additional_ca: &[(&str, Vec<f32>)],
-    _cb_tag: Option<&str>,
-    _ub_tag: Option<&str>,
-    _sample_tag: Option<&str>,
-    _output_format: &str,
+    cb_tag: Option<&str>,
+    ub_tag: Option<&str>,
+    sample_tag: Option<&str>,
+    output_format: &str,
+    _cb_is_integer: bool,
+    _putative_cell_tag: Option<&str>,
 ) -> anyhow::Result<()> {
     anyhow::bail!("BAM support required. Recompile with: cargo build --features bam")
 }
 
 #[cfg(not(feature = "bam"))]
-fn run_inner_with_options(
+pub(crate) fn run_inner_with_options(
     bamfile: &[String],
     gtffile: &str,
     bcfile: Option<&str>,
@@ -783,6 +884,8 @@ fn run_inner_with_options(
     ub_tag: Option<&str>,
     sample_tag: Option<&str>,
     output_format: &str,
+    _cb_is_integer: bool,
+    _putative_cell_tag: Option<&str>,
     counting: &CountingOptions,
     _telemetry: &mut Option<Telemetry>,
 ) -> anyhow::Result<()> {
@@ -909,12 +1012,16 @@ mod tests {
     // ── barcode parsing (gem_grp logic extracted for testing) ─────────────────
 
     fn parse_gem_grp(bcs: &[&str]) -> String {
-        let suffixes: std::collections::HashSet<&str> =
-            bcs.iter().filter_map(|bc| bc.split('-').last()).collect();
-        if suffixes.len() == 1 {
-            format!("-{}", bcs[0].split('-').last().unwrap_or("1"))
-        } else {
-            "x".to_string()
+        let suffixes: std::collections::HashSet<&str> = bcs
+            .iter()
+            .copied()
+            .filter(|bc| bc.contains('-'))
+            .map(|bc| bc.split('-').last().unwrap_or(bc))
+            .collect();
+        match suffixes.len() {
+            0 => String::new(),
+            1 => format!("-{}", suffixes.iter().next().unwrap()),
+            _ => "x".to_string(),
         }
     }
 
@@ -937,9 +1044,22 @@ mod tests {
     }
 
     #[test]
-    fn gem_grp_no_suffix_returns_x() {
+    fn gem_grp_no_suffix_returns_empty_group() {
         let bcs = ["ACGTACGT", "TTTTGGGG"];
-        assert_eq!(parse_gem_grp(&bcs), "x");
+        assert_eq!(parse_gem_grp(&bcs), "");
+    }
+
+    #[test]
+    fn gem_grp_bare_barcodes_carry_no_group_suffix() {
+        // BD Rhapsody lists integer cell-label indexes; the whole entry is the
+        // barcode, and no `-N` GEM group exists to append to CellIDs.
+        let bcs = ["1", "2", "3"];
+        assert_eq!(parse_gem_grp(&bcs), "");
+        let set = parse_bcset(&bcs);
+        assert_eq!(
+            set,
+            HashSet::from(["1".to_string(), "2".to_string(), "3".to_string()])
+        );
     }
 
     #[test]

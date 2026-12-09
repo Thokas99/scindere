@@ -33,6 +33,8 @@ mod count_regression;
 #[cfg_attr(not(feature = "bam"), allow(dead_code))]
 pub(crate) mod diagnostics;
 pub(crate) mod resource_budget;
+#[cfg(all(test, feature = "bam"))]
+mod technology_regression;
 // shortcut: these allowlisted Clippy lints remain in inherited modules; remove each allowance when that module gets a focused, tested cleanup.
 #[allow(
     clippy::collapsible_if,

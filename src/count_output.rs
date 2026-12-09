@@ -279,6 +279,32 @@ fn estimated_cell_metadata_bytes(checkpoint: &Checkpoint, batch: &SparseBatch) -
         .saturating_add(128)
 }
 
+/// Checks that the exported cell identifiers are unique.
+///
+/// With sample prefixing the identifier carries the sample of origin, so
+/// uniqueness holds by construction. With native identifiers (`--no-sample-prefix`)
+/// two samples can share a barcode, which would silently merge cells; that case
+/// is rejected instead.
+fn ensure_unique_cell_ids(checkpoint: &Checkpoint) -> Result<()> {
+    if checkpoint.manifest.metadata.sample_prefix {
+        return Ok(());
+    }
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    for batch_index in 0..checkpoint.manifest.batches.len() {
+        let batch = checkpoint.read_batch(batch_index)?;
+        for key in &batch.keys {
+            let (id, _) = checkpoint.manifest.metadata.cell_id(key);
+            if let Some(previous) = seen.insert(id.clone(), key.clone()) {
+                anyhow::bail!(
+                    "duplicate cell identifier {id}: cells {previous} and {key} are distinct cells. \
+                     Run without --no-sample-prefix, or confirm the samples use disjoint barcodes"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_cell_metadata(
     checkpoint: &Checkpoint,
     batch: &SparseBatch,
@@ -452,6 +478,7 @@ pub(crate) fn write_h5ad_with_report_with_budget(
         checkpoint.manifest.complete(),
         "counting is incomplete; resume counting before export"
     );
+    ensure_unique_cell_ids(checkpoint)?;
     let cells = checkpoint.manifest.rows()?;
     let meta = &checkpoint.manifest.metadata;
     let mut has_samples = false;
@@ -576,6 +603,7 @@ pub(crate) fn write_loom_with_report_with_budget(
         checkpoint.manifest.complete(),
         "counting is incomplete; resume counting before export"
     );
+    ensure_unique_cell_ids(checkpoint)?;
     let cells = checkpoint.manifest.rows()?;
     let meta = &checkpoint.manifest.metadata;
     let genes = meta.genes.len();
