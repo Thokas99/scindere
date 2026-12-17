@@ -78,6 +78,7 @@ impl Conventions {
 }
 
 /// Reads the sample's first records to decide which counting conventions apply.
+#[cfg(feature = "bam")]
 pub fn inspect(args: InspectArgs) -> anyhow::Result<()> {
     let report = inspect_bam(&args.bamfile, args.reads)?;
     println!("file: {}", args.bamfile);
@@ -99,6 +100,11 @@ pub fn inspect(args: InspectArgs) -> anyhow::Result<()> {
     );
     println!("barcoded reads: {}", report.conventions.barcoded);
     Ok(())
+}
+
+#[cfg(not(feature = "bam"))]
+pub fn inspect(_args: InspectArgs) -> anyhow::Result<()> {
+    anyhow::bail!("BAM support requires --features bam at compile time")
 }
 
 /// Samples `reads` records and derives the technology conventions of a BAM.
