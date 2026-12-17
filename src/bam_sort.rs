@@ -750,7 +750,10 @@ fn write_sort_receipt(
         tag: &'a str,
     }
 
-    let parent = path.parent().unwrap_or(Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let partial = path.with_extension(format!("partial-{:016x}", rand::random::<u64>()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)

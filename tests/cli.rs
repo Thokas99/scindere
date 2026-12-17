@@ -67,6 +67,64 @@ fn cli_exposes_runbd_and_inspect_commands() {
     }
 }
 
+#[cfg(feature = "bam")]
+#[test]
+fn runbd_accepts_bare_bam_paths_in_the_working_directory() {
+    use noodles_sam::alignment::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sam = concat!(
+        "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:1000\n",
+        "later\t0\tchr1\t150\t255\t20M\t*\t0\t0\t*\t*\tCB:i:2\tMA:Z:AAAA\tCN:Z:T\tNH:i:1\n",
+        "earlier\t0\tchr1\t120\t255\t20M\t*\t0\t0\t*\t*\tCB:i:1\tMA:Z:AAAA\tCN:Z:T\tNH:i:1\n",
+    );
+    let mut reader = noodles_sam::io::Reader::new(sam.as_bytes());
+    let header = reader.read_header().unwrap();
+    let mut writer = noodles_bam::io::Writer::new(
+        std::fs::File::create(dir.path().join("sample_Bioproduct.bam")).unwrap(),
+    );
+    writer.write_header(&header).unwrap();
+    for record in reader.record_bufs(&header) {
+        writer
+            .write_alignment_record(&header, &record.unwrap())
+            .unwrap();
+    }
+    writer.try_finish().unwrap();
+    drop(writer);
+    std::fs::write(
+        dir.path().join("genes.gtf"),
+        "chr1\ttest\texon\t100\t199\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"Gene1\"; exon_number \"1\";\n",
+    )
+    .unwrap();
+
+    let args = [
+        "runbd",
+        "sample_Bioproduct.bam",
+        "--gtf",
+        "genes.gtf",
+        "--min-molecules",
+        "0",
+    ];
+    for name in ["first.h5ad", "second.h5ad"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_scindere"))
+            .current_dir(dir.path())
+            .args(args)
+            .args(["--output", name])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let h5ad = hdf5::File::open(dir.path().join(name)).unwrap();
+        assert_eq!(
+            h5ad.group("obs").unwrap().dataset("_index").unwrap().size(),
+            2
+        );
+    }
+}
+
 #[cfg(not(feature = "bam"))]
 #[test]
 fn inspect_reports_bam_feature_requirement_when_disabled() {
