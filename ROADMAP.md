@@ -11,7 +11,7 @@ This page tracks implemented work, remaining work and the evidence required to c
 ## 2. Compact molecule evidence — Partial
 
 - **Implemented:** All three counter paths store per-molecule evidence in flat vectors and intersect sorted transcript indices. Count regressions cover eight logic modes, high-multiplicity UMIs and interleaved-sample resume. Public mapping and `Logic::count` APIs and checkpoint format v2 remain unchanged.
-- **Evidence:** A 200,000-read synthetic case showed no measurable RSS change; see the [benchmark results](docs/benchmarks/index.md).
+- **Evidence:** A 200,000-read synthetic case showed no measurable RSS change; see the [benchmark results](https://thokas99.github.io/scindere/docs/reference/benchmarks/).
 - **Remaining:** Measure on representative BAMs and under constrained cgroups; test large barcode groups and exact resumed output.
 
 ## 3. Memory-aware parallel barcode counting — Partial
@@ -30,11 +30,11 @@ This page tracks implemented work, remaining work and the evidence required to c
 ## 5. Scientific diagnostics and reporting — Implemented; performance validation limited
 
 - **Implemented:** Stable record-, alignment- and molecule-level reason identifiers; accepted ambiguous/workflow layer outcomes; bounded run/sample aggregation; v2-compatible committed diagnostics sidecar and partial legacy recovery; offline versioned JSON report; checkpoint, H5AD and Loom provenance; matrix and accounting reconciliation.
-- **Evidence:** Synthetic BAM regressions exercise all eight accepted mode names, known intron exclusions, malformed tags, interrupted sidecar writes, legacy v2 checkpoints, repeated offline export and both output formats. A 200,000-read synthetic benchmark compares the existing compact-evidence baseline to diagnostics-enabled counting; results and scope are recorded in the [benchmark report](docs/benchmarks/index.md).
+- **Evidence:** Synthetic BAM regressions exercise all eight accepted mode names, known intron exclusions, malformed tags, interrupted sidecar writes, legacy v2 checkpoints, repeated offline export and both output formats. A 200,000-read synthetic benchmark compares the existing compact-evidence baseline to diagnostics-enabled counting; results and scope are recorded in the [benchmark report](https://thokas99.github.io/scindere/docs/reference/benchmarks/).
 - **Remaining:** Validate counting overhead and peak memory with representative production BAMs and benchmark output/report generation on realistic multi-sample checkpoints. Synthetic measurements do not close those production gates.
-- **Specification:** [Scientific diagnostics](docs/diagnostics.md).
+- **Specification:** [Scientific diagnostics](https://thokas99.github.io/scindere/docs/user-guide/diagnostics/).
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for validation commands, [output and checkpoint recovery](docs/output.md) for compatibility rules, and the [Rust API](docs/api.md) for library documentation. Archived implementation plans and design notes are retained outside the public docs tree.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for validation commands, [output and checkpoint recovery](https://thokas99.github.io/scindere/docs/user-guide/output/) for compatibility rules, and the [Rust API](https://thokas99.github.io/scindere/api/scindere/) for library documentation. Archived implementation plans and design notes are retained outside the public docs tree.
 
 ## 6. Native 10x and BD Rhapsody commands — Unresolved input failure
 
@@ -42,4 +42,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for validation commands, [output and chec
 - **Unresolved:** `runbd` on a synthetic BAM converted from a hand-written SAM that is not coordinate sorted failed with an I/O error (`No such file or directory (os error 2)`). The cause is not identified: the same command and flags succeed on a properly ordered synthetic BAM, and the equivalent code path is covered by passing regressions. Not investigated further.
 - **Validation:** Synthetic regressions cover 10x and BD barcode extraction, UMI handling, cell filtering, count conservation, identifier handling and AnnData interoperability. Real-data validation is not covered.
 - **Remaining:** Reproduce the unresolved BAM failure on ordered input and determine its cause, then validate both commands on representative 10x and BD Rhapsody BAMs.
-- **Specification:** [Supported workflows](docs/supported-workflows.md).
+- **Specification:** [Supported workflows](https://thokas99.github.io/scindere/docs/getting-started/supported-workflows/).

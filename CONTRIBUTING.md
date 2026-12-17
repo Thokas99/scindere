@@ -28,22 +28,21 @@ cargo package --list
 
 ## Documentation site
 
-Install the mdBook version used by CI:
+Build the site with Python 3.11 or newer and the pinned Zensical release. Copy the generated Rust API reference into the site:
 
 ~~~sh
-cargo install --locked --version 0.5.4 mdbook
-~~~
-
-Build the book and place the generated Rust API beside it:
-
-~~~sh
+python3 -m venv .venv-docs
+. .venv-docs/bin/activate
+python -m pip install -r requirements-docs.txt
+zensical build --clean --strict
 cargo doc --locked --no-deps --all-features
-mdbook build --dest-dir target/mdbook
-mkdir -p target/mdbook/api
-cp -a target/doc/. target/mdbook/api/
+mkdir -p target/zensical/api
+cp -a target/doc/. target/zensical/api/
 ~~~
 
-The published [Rust API reference](docs/api.md) is generated from the public crate.
+Run `zensical serve` to preview Markdown changes with live reload.
+
+The published [Rust API reference](https://thokas99.github.io/scindere/api/scindere/) is generated from the public crate.
 
 The library keeps a scoped Clippy allowlist for inherited translation-era lints. Keep it limited to the documented modules and remove allowances when those areas receive behavior-focused cleanup.
 
@@ -51,6 +50,6 @@ The regression suite covers generated BAM fixtures, checkpoint resume and corrup
 
 ## Compatibility and attribution
 
-Read [output and checkpoint recovery](docs/output.md#checkpoint-format-and-compatibility) before changing serialization. Keep feature claims in the project README aligned with the implementation and [roadmap](ROADMAP.md). Preserve upstream notices and scientific credit; see [Citation & Credits](docs/citation.md).
+Read [output and checkpoint recovery](https://thokas99.github.io/scindere/docs/user-guide/output/#checkpoint-format-and-compatibility) before changing serialization. Keep feature claims in the project README aligned with the implementation and [roadmap](ROADMAP.md). Preserve upstream notices and scientific credit; see [Citation & Credits](https://thokas99.github.io/scindere/docs/about/citation/).
 
 Scindere is not currently publishable to crates.io. Do not change Cargo.toml publication settings or create releases as part of a routine code change.

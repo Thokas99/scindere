@@ -1,4 +1,7 @@
-# Rust API
+---
+title: Rust API
+---
+
 
 [Open the generated Rust API reference](https://thokas99.github.io/scindere/api/scindere/index.html).
 

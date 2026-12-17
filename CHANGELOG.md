@@ -15,7 +15,7 @@
 - Treat a bare whitelist barcode (including BD Rhapsody's integer index) as carrying no GEM-group suffix.
 - Add technology regressions covering 10x and BD barcode extraction, UMI handling, cell filtering, count conservation and AnnData interoperability.
 
-The molecule-classification method follows velocyto and La Manno et al.; Scindere does not introduce a new classifier. The history before Scindere, including contributions inherited from velocyto-rs-lite, is documented in [Citation & Credits](docs/citation.md).
+The molecule-classification method follows velocyto and La Manno et al.; Scindere does not introduce a new classifier. The history before Scindere, including contributions inherited from velocyto-rs-lite, is documented in [Citation & Credits](https://thokas99.github.io/scindere/docs/about/citation/).
 
 ## Scindere 0.1.0 — initial development
 

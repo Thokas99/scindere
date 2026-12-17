@@ -1,4 +1,7 @@
-# Scientific diagnostics and provenance
+---
+title: Scientific diagnostics and provenance
+---
+
 
 Each completed run writes `<sample>.diagnostics.json` beside its H5AD/Loom
 outputs. The report is derived from the completed checkpoint and can be

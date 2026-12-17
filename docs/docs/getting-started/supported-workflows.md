@@ -1,4 +1,7 @@
-# Supported Workflows
+---
+title: Supported Workflows
+---
+
 
 Scindere reads position-sorted BAM alignments and a GTF from the same genome
 reference. The generic `run` command accepts one or more BAM files; specialized
@@ -109,4 +112,4 @@ The repository also includes an [Apptainer definition](https://github.com/Thokas
 for a Linux image with HDF5 runtime libraries. The `--count-memory-mb` setting
 caps estimated counting components, not total job RSS. Resource snapshots also
 adjust sorting and checkpoint export to available capacity; annotation and
-runtime overhead remain outside the count estimate. See [Configuration](configuration.md).
+runtime overhead remain outside the count estimate. See [Configuration](../user-guide/configuration.md).

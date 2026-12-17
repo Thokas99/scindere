@@ -78,7 +78,6 @@ impl Conventions {
 }
 
 /// Reads the sample's first records to decide which counting conventions apply.
-#[cfg(feature = "bam")]
 pub fn inspect(args: InspectArgs) -> anyhow::Result<()> {
     let report = inspect_bam(&args.bamfile, args.reads)?;
     println!("file: {}", args.bamfile);
@@ -100,11 +99,6 @@ pub fn inspect(args: InspectArgs) -> anyhow::Result<()> {
     );
     println!("barcoded reads: {}", report.conventions.barcoded);
     Ok(())
-}
-
-#[cfg(not(feature = "bam"))]
-pub fn inspect(_args: InspectArgs) -> anyhow::Result<()> {
-    anyhow::bail!("BAM support requires --features bam at compile time")
 }
 
 /// Samples `reads` records and derives the technology conventions of a BAM.
@@ -163,9 +157,10 @@ pub fn inspect_bam(path: &str, reads: usize) -> anyhow::Result<Inspection> {
     })
 }
 
+/// Returns an error when Scindere is built without BAM support.
 #[cfg(not(feature = "bam"))]
 pub fn inspect_bam(_path: &str, _reads: usize) -> anyhow::Result<Inspection> {
-    anyhow::bail!("BAM support requires --features bam at compile time")
+    anyhow::bail!("BAM support required. Recompile with: cargo build --features bam")
 }
 
 /// BD Rhapsody stores the cell label as an integer index (`CB:i:`), while
@@ -187,9 +182,11 @@ fn cell_label_is_integer(record: &noodles_sam::alignment::RecordBuf) -> bool {
 }
 
 /// Tags that carry a cell barcode in the platforms Scindere supports.
+#[cfg(feature = "bam")]
 const CELL_TAGS: [[u8; 2]; 3] = [*b"CB", *b"XC", *b"CR"];
 /// Tags that carry a molecular identifier: `UB` (10x), `XM` (Drop-seq) and
 /// `MA` (BD Rhapsody's RSEC-adjusted molecular identifier).
+#[cfg(feature = "bam")]
 const UMI_TAGS: [[u8; 2]; 3] = [*b"UB", *b"XM", *b"MA"];
 
 /// True when the record carries `tag`.
