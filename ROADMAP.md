@@ -36,10 +36,10 @@ This page tracks implemented work, remaining work and the evidence required to c
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for validation commands, [output and checkpoint recovery](https://thokas99.github.io/scindere/docs/user-guide/output/) for compatibility rules, and the [Rust API](https://thokas99.github.io/scindere/api/scindere/) for library documentation. Archived implementation plans and design notes are retained outside the public docs tree.
 
-## 6. Native 10x and BD Rhapsody commands — Unresolved input failure
+## 6. Native 10x and BD Rhapsody commands — Production validation pending
 
 - **Implemented:** The `runbd` command applies the documented BD Rhapsody WTA conventions (integer `CB` cell-label indexes, RSEC-adjusted `MA` molecular identifiers, `CN` putative-cell filtering) and discovers the Bioproduct BAM and RSEC barcode whitelist from a pipeline folder, reusing the shared counting, checkpoint, diagnostics and export paths. The `inspect` command reports the conventions a BAM uses. Corrected molecular identifiers are used without a raw-UMI fallback; reads lacking them are reported as input filters. The inherited minimum-molecule cell filter is exposed as `--min-molecules`, with whitelist runs unaffected, and `--no-sample-prefix` keeps native cell identifiers, refusing an export whose identifiers would collide.
-- **Unresolved:** `runbd` on a synthetic BAM converted from a hand-written SAM that is not coordinate sorted failed with an I/O error (`No such file or directory (os error 2)`). The cause is not identified: the same command and flags succeed on a properly ordered synthetic BAM, and the equivalent code path is covered by passing regressions. Not investigated further.
+- **Fixed:** A BAM filename with no directory component failed after sorting because the sort receipt tried to sync an empty path. A CLI regression covers a bare BD BAM filename and reuse of its staged sort.
 - **Validation:** Synthetic regressions cover 10x and BD barcode extraction, UMI handling, cell filtering, count conservation, identifier handling and AnnData interoperability. Real-data validation is not covered.
-- **Remaining:** Reproduce the unresolved BAM failure on ordered input and determine its cause, then validate both commands on representative 10x and BD Rhapsody BAMs.
+- **Remaining:** Validate both commands on representative 10x and BD Rhapsody BAMs.
 - **Specification:** [Supported workflows](https://thokas99.github.io/scindere/docs/getting-started/supported-workflows/).
