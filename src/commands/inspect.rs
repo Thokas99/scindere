@@ -1,8 +1,10 @@
 //! Reports the technology and barcode conventions a BAM file uses, so users can
 //! confirm which subcommand and tag overrides apply before counting.
 
+#[cfg(feature = "bam")]
 use anyhow::Context;
 use clap::Args;
+#[cfg(feature = "bam")]
 use std::collections::BTreeMap;
 
 /// Arguments for the `inspect` subcommand.
@@ -100,6 +102,7 @@ pub fn inspect(args: InspectArgs) -> anyhow::Result<()> {
 }
 
 /// Samples `reads` records and derives the technology conventions of a BAM.
+#[cfg(feature = "bam")]
 pub fn inspect_bam(path: &str, reads: usize) -> anyhow::Result<Inspection> {
     let mut reader = noodles_bam::io::Reader::new(
         std::fs::File::open(path).with_context(|| format!("Opening {path}"))?,
@@ -154,8 +157,15 @@ pub fn inspect_bam(path: &str, reads: usize) -> anyhow::Result<Inspection> {
     })
 }
 
+/// Returns an error when Scindere is built without BAM support.
+#[cfg(not(feature = "bam"))]
+pub fn inspect_bam(_path: &str, _reads: usize) -> anyhow::Result<Inspection> {
+    anyhow::bail!("BAM support required. Recompile with: cargo build --features bam")
+}
+
 /// BD Rhapsody stores the cell label as an integer index (`CB:i:`), while
 /// 10x and other platforms store a nucleotide string (`CB:Z:`).
+#[cfg(feature = "bam")]
 fn cell_label_is_integer(record: &noodles_sam::alignment::RecordBuf) -> bool {
     use noodles_sam::alignment::record_buf::data::field::Value;
     matches!(
@@ -172,17 +182,21 @@ fn cell_label_is_integer(record: &noodles_sam::alignment::RecordBuf) -> bool {
 }
 
 /// Tags that carry a cell barcode in the platforms Scindere supports.
+#[cfg(feature = "bam")]
 const CELL_TAGS: [[u8; 2]; 3] = [*b"CB", *b"XC", *b"CR"];
 /// Tags that carry a molecular identifier: `UB` (10x), `XM` (Drop-seq) and
 /// `MA` (BD Rhapsody's RSEC-adjusted molecular identifier).
+#[cfg(feature = "bam")]
 const UMI_TAGS: [[u8; 2]; 3] = [*b"UB", *b"XM", *b"MA"];
 
 /// True when the record carries `tag`.
+#[cfg(feature = "bam")]
 fn tag_has_value(record: &noodles_sam::alignment::RecordBuf, tag: &[u8; 2]) -> bool {
     record.data().get(tag).is_some()
 }
 
 /// The `tag` value as text, if present and readable.
+#[cfg(feature = "bam")]
 fn tag_value(record: &noodles_sam::alignment::RecordBuf, tag: &[u8; 2]) -> Option<String> {
     use noodles_sam::alignment::record_buf::data::field::Value;
     Some(match record.data().get(tag)? {
@@ -200,6 +214,7 @@ fn tag_value(record: &noodles_sam::alignment::RecordBuf, tag: &[u8; 2]) -> Optio
 }
 
 /// Orders tag candidates by descending read count, then by tag name.
+#[cfg(feature = "bam")]
 fn sort_by_reads(counts: BTreeMap<[u8; 2], usize>) -> Vec<TagCount> {
     let mut tags: Vec<TagCount> = counts
         .into_iter()
@@ -209,7 +224,7 @@ fn sort_by_reads(counts: BTreeMap<[u8; 2], usize>) -> Vec<TagCount> {
     tags
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "bam"))]
 mod tests {
     use super::*;
 

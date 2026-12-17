@@ -66,3 +66,15 @@ fn cli_exposes_runbd_and_inspect_commands() {
         );
     }
 }
+
+#[cfg(not(feature = "bam"))]
+#[test]
+fn inspect_reports_bam_feature_requirement_when_disabled() {
+    let output = Command::new(env!("CARGO_BIN_EXE_scindere"))
+        .args(["inspect", "input.bam"])
+        .output()
+        .expect("run inspect without BAM support");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("BAM support required. Recompile with: cargo build --features bam"));
+}
