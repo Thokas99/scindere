@@ -1,11 +1,21 @@
+/* Hallmark · v2.0.0 · modern-minimal · built: Zensical · redesign: polish */
+/* Critique: Keep a compact technical reading surface; make keyboard focus visible. */
+
+:root {
+  --scindere-link-light: #006c63;
+  --scindere-accent-light: #603b91;
+  --scindere-link-dark: #70d7c8;
+  --scindere-accent-dark: #c9abf6;
+}
+
 [data-md-color-scheme="default"] {
-  --md-typeset-a-color: #006c63;
-  --md-accent-fg-color: #603b91;
+  --md-typeset-a-color: var(--scindere-link-light);
+  --md-accent-fg-color: var(--scindere-accent-light);
 }
 
 [data-md-color-scheme="slate"] {
-  --md-typeset-a-color: #70d7c8;
-  --md-accent-fg-color: #c9abf6;
+  --md-typeset-a-color: var(--scindere-link-dark);
+  --md-accent-fg-color: var(--scindere-accent-dark);
 }
 
 .md-typeset :is(p, li) {
@@ -19,7 +29,12 @@
   block-size: auto;
 }
 
-.md-typeset a:focus-visible {
+.md-typeset a:focus-visible,
+.md-header :is(a, button, label):focus-visible {
   outline: 2px solid currentColor;
   outline-offset: 3px;
+}
+
+.md-typeset a:active {
+  color: var(--md-accent-fg-color);
 }

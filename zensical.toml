@@ -6,6 +6,7 @@ repo_url = "https://github.com/Thokas99/scindere"
 site_dir = "target/zensical"
 exclude_docs = "/superpowers/"
 extra_css = ["assets/scindere.css"]
+extra_javascript = ["assets/header-controls.js"]
 nav = [
   { "Scindere" = "index.md" },
   { "Documentation" = [
