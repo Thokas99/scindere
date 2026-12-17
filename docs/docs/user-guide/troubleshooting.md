@@ -1,8 +1,11 @@
-# Troubleshooting
+---
+title: Troubleshooting
+---
+
 
 ## HDF5 headers or library not found
 
-Install the HDF5 development package and pkg-config on the build host. The executable links to the system HDF5 library, so the matching runtime library must also be present on execution hosts. See [installation](installation.md).
+Install the HDF5 development package and pkg-config on the build host. The executable links to the system HDF5 library, so the matching runtime library must also be present on execution hosts. See [installation](../getting-started/installation.md).
 
 ## A count batch exceeds its budget
 

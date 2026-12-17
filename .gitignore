@@ -1,5 +1,7 @@
 # Rust build artifacts
 /target/
+# Documentation build environment
+/.venv-docs/
 
 # IDE and editor state
 .vscode/

@@ -1,4 +1,7 @@
-# Citation & Credits
+---
+title: Citation & Credits
+---
+
 
 ## Scientific method
 

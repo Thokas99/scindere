@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/scindere-mark.svg" width="120" alt="Scindere branching transcript mark">
+  <img src="https://thokas99.github.io/scindere/assets/scindere-mark.svg" width="120" alt="Scindere branching transcript mark">
 </p>
 <h1 align="center">Scindere</h1>
 <p align="center"><strong>Resource-aware RNA splicing quantification for single-cell transcriptomics.</strong></p>
@@ -16,7 +16,7 @@ single-nucleus BAM alignments with a genome-matched GTF. It supports RNA velocit
 analysis but does not infer velocity; molecule classification follows velocyto.
 
 <p align="center">
-  <img src="docs/assets/quantification-workflow.svg" alt="BAM, GTF and barcode inputs are grouped and classified into bounded batches, sparse checkpoints, then H5AD or Loom count layers." width="100%">
+  <img src="https://thokas99.github.io/scindere/assets/quantification-workflow.svg" alt="BAM, GTF and barcode inputs are grouped and classified into bounded batches, sparse checkpoints, then H5AD or Loom count layers." width="100%">
 </p>
 
 ## Capabilities
@@ -42,7 +42,7 @@ counting-memory estimate across workers.
 ## Installation
 
 Requires Rust 1.89 or newer and HDF5 development libraries (plus `pkg-config` on
-Unix-like build hosts). See the [installation guide](https://thokas99.github.io/scindere/installation.html).
+Unix-like build hosts). See the [installation guide](https://thokas99.github.io/scindere/docs/getting-started/installation/).
 
 ~~~sh
 cargo install --locked \
@@ -90,14 +90,14 @@ adata.layers["unspliced"]
 adata.layers["ambiguous"]
 ```
 
-Find [quick-start, workflow and recovery guides](https://thokas99.github.io/scindere/).
+Find [Quick Start](https://thokas99.github.io/scindere/docs/getting-started/quick-start/), [supported workflows](https://thokas99.github.io/scindere/docs/getting-started/supported-workflows/) and [output and recovery](https://thokas99.github.io/scindere/docs/user-guide/output/).
 
 ## Benchmarks
 
 A synthetic 200,000-read case measured 0.112 s median count time versus 0.121 s
 for the map-based baseline, with no measurable RSS change. This fixture does not
 establish production performance or whole-job memory use; see the
-[benchmark methods and results](https://thokas99.github.io/scindere/benchmarks/index.html).
+[benchmark methods and results](https://thokas99.github.io/scindere/docs/reference/benchmarks/).
 
 ## Citation, credits and license
 
@@ -105,6 +105,6 @@ Scindere carries forward Rust implementation and engineering work from
 [velocyto-rs](https://github.com/zqfang/velocyto-rs) and `velocyto-rs-lite`.
 The molecule-classification method follows velocyto and La Manno et al.,
 [“RNA velocity of single cells”](https://doi.org/10.1038/s41586-018-0414-6);
-Scindere does not introduce a new classifier. See [Citation & Credits](https://thokas99.github.io/scindere/citation.html)
+Scindere does not introduce a new classifier. See [Citation & Credits](https://thokas99.github.io/scindere/docs/about/citation/)
 and [CITATION.cff](CITATION.cff). Scindere is BSD 2-Clause licensed; preserve
 upstream notices when redistributing.

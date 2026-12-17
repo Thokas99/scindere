@@ -1,4 +1,7 @@
-# Quick Start
+---
+title: Quick Start
+---
+
 
 This example counts molecules from a position-sorted BAM with a cell-barcode
 tag, a UMI tag and a genome-matched GTF. For build requirements, see
@@ -38,5 +41,5 @@ scindere write-output results/sample.counts --outputfolder results --output-form
 ~~~
 
 For other input layouts, see [Supported Workflows](supported-workflows.md).
-For memory estimates and sorting settings, see [Configuration](configuration.md).
-Checkpoint details and compatibility are in [Output & Recovery](output.md).
+For memory estimates and sorting settings, see [Configuration](../user-guide/configuration.md).
+Checkpoint details and compatibility are in [Output & Recovery](../user-guide/output.md).

@@ -1,0 +1,25 @@
+[data-md-color-scheme="default"] {
+  --md-typeset-a-color: #006c63;
+  --md-accent-fg-color: #603b91;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-typeset-a-color: #70d7c8;
+  --md-accent-fg-color: #c9abf6;
+}
+
+.md-typeset :is(p, li) {
+  max-inline-size: 60ch;
+  text-wrap: pretty;
+}
+
+.md-typeset img[src$="/scindere-mark.svg"],
+.md-typeset img[src="assets/scindere-mark.svg"] {
+  inline-size: 7rem;
+  block-size: auto;
+}
+
+.md-typeset a:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}

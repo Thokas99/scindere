@@ -1,4 +1,7 @@
-# Output and checkpoint recovery
+---
+title: Output and checkpoint recovery
+---
+
 
 Scindere writes spliced, unspliced and ambiguous molecule counts to H5AD or Loom.
 It also writes `<sample>.diagnostics.json` and embeds software, workflow and

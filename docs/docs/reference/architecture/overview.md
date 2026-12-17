@@ -1,4 +1,7 @@
-# Architecture overview
+---
+title: Architecture overview
+---
+
 
 ## Counting path
 
@@ -13,7 +16,7 @@ aggregated for the run and bounded sample labels, then appended to a
 checkpoint-local ledger before the manifest publishes the matching cursor and
 sidecar offset. Output reports and provenance are rebuilt from that committed
 state, independently of the source BAM. See the
-[diagnostics specification](../diagnostics.md) for units and compatibility.
+[diagnostics specification](../../user-guide/diagnostics.md) for units and compatibility.
 
 The internal counter stores each molecule's evidence in a flat vector. It materializes the public `Molitem` representation for one molecule at classification, leaving the public `Logic::count` interface unchanged. The public `count()` API still collects all returned batches; `count_stream()` emits one batch at a time. Parallel partitions are serialized in input order into one existing version-2 checkpoint shard, so worker count does not change commit cursors or checkpoint compatibility.
 
@@ -25,7 +28,7 @@ The internal counter stores each molecule's evidence in a flat vector. It materi
 - Resource snapshots use Slurm memory requests, cgroup v2 limits or host `MemAvailable`, hold a 15% reserve, and adjust sorting, counting and output. Counting refreshes capacity between complete raw-barcode groups.
 - Annotation loading and runtime overhead are outside the component estimate. The 512 MiB fallback applies only when no usable resource source is available.
 
-A single raw-barcode group that exceeds the count estimate fails explicitly; previously committed checkpoints remain available. When several groups exceed the shared evidence allowance together, they are retried individually. See [configuration](../configuration.md), [output and checkpoint recovery](../output.md#checkpoint-format-and-compatibility) and [benchmarks](../benchmarks/index.md) for the current measurement scope.
+A single raw-barcode group that exceeds the count estimate fails explicitly; previously committed checkpoints remain available. When several groups exceed the shared evidence allowance together, they are retried individually. See [configuration](../../user-guide/configuration.md), [output and checkpoint recovery](../../user-guide/output.md#checkpoint-format-and-compatibility) and [benchmarks](../benchmarks/index.md) for the current measurement scope.
 
 ## Current execution limits
 

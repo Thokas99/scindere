@@ -1,4 +1,7 @@
-# Installation
+---
+title: Installation
+---
+
 
 Scindere is currently installed from the Git repository. The Cargo package is marked not publishable.
 
