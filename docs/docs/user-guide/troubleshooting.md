@@ -47,14 +47,6 @@ A `cellsorted_` BAM without Scindere's sort record is in the way, for example on
 
 `--putative-cell-tag CN` is set, by you or by `runbd`, and a read has no `CN` tag. For a BAM that is not from BD Rhapsody, use `run` without that flag.
 
-## run-dropest does nothing
-
-It logs `--bcfile/-b is required` and exits with status 0. Pass the barcode list with `--bcfile`.
-
 ## A count batch exceeds its budget
 
 Barcode groups stay together. If several groups do not fit together, lower `--cell-batch-size`. If one group alone does not fit, raise `--memory` or request a larger Slurm or container allocation. Committed batches are kept, so add `--resume-from`.
-
-## HDF5 headers or library not found
-
-Install the HDF5 development package and pkg-config on the build host. Execution hosts need the HDF5 runtime library. See [installation](../getting-started/installation.md).

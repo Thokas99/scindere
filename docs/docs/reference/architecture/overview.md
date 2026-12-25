@@ -25,6 +25,6 @@ Memory limits are described in the [command reference](../../user-guide/configur
 ## Current execution limits
 
 `run`, `run10x` and `runbd` can schedule barcode groups across workers
-(`--threads`); other commands use one worker. Constrained cgroup and
+(`--threads`). Constrained cgroup and
 representative-BAM measurements remain open validation gates; see
 [benchmarks](../benchmarks/index.md).

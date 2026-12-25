@@ -16,8 +16,7 @@ These counts are the input to RNA velocity analysis. Scindere does not infer vel
 |---|---|
 | Cell Ranger sample folder | [`run10x`](docs/getting-started/supported-workflows.md#10x-genomics-cell-ranger) |
 | BD Rhapsody WTA | [`runbd`](docs/getting-started/supported-workflows.md#bd-rhapsody-wta) |
-| Smart-seq2, one BAM per cell | [`run-smartseq2`](docs/getting-started/supported-workflows.md#smart-seq2) |
-| DropEst BAM | [`run-dropest`](docs/getting-started/supported-workflows.md#dropest) |
+| Smart-seq2, one BAM per cell | [`run -c`](docs/getting-started/supported-workflows.md#smart-seq2) |
 | Other BAM with cell and UMI tags | [`run`](docs/getting-started/supported-workflows.md#generic-bam) |
 | Not sure | [`inspect`](docs/getting-started/quick-start.md#1-inspect-the-bam) |
 

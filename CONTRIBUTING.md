@@ -4,7 +4,7 @@ Scindere is scientific software. Changes to molecule assignment, count layers, b
 
 ## Development setup
 
-Use Rust 1.89 or newer. The build and runtime require system HDF5 libraries; Unix build hosts also need pkg-config. On Debian or Ubuntu:
+Use Rust 1.89 or newer. The tests read outputs back with libhdf5, so running them needs the system HDF5 library and, on Unix, pkg-config. The `scindere` binary does not. On Debian or Ubuntu:
 
 ```sh
 sudo apt-get install -y build-essential libhdf5-dev pkg-config

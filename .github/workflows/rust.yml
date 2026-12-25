@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install HDF5 development libraries
+      - name: Install HDF5 for the test read-back
         run: sudo apt-get update && sudo apt-get install -y libhdf5-dev pkg-config
       - name: Check formatting
         run: cargo fmt --all -- --check

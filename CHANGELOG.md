@@ -2,9 +2,17 @@
 
 ## Unreleased
 
+Removed:
+
+- Loom output, `--output-format` and `-t`/`--dtype`; output is H5AD only.
+- `run-dropest`, `dropest-bc-correct` and `run-smartseq2`. For Smart-seq2, use `run -c -U -l SmartSeq2`.
+- `--metadatatable`/`-s` and `--dump`/`-d`, which did nothing.
+- The library's velocity, neighbor and analysis modules.
+- libhdf5 as a build and runtime requirement; only the tests use it.
+
 Count changes (compare with earlier results before mixing them; do not resume a checkpoint from an earlier build):
 
-- GTF and mask chromosome names are normalised like BAM names, so `chrM` and UCSC scaffold genes are counted; `var` shows `MT` and the scaffold accession. Names without `chr` are no longer split at `_`.
+- GTF and mask chromosome names are normalised like BAM names, so mitochondrial and scaffold genes on `chr`-style references now count; `var` shows `MT` and the scaffold accession. Names without `chr` are no longer split at `_`.
 - Intron validation no longer depends on BAM order with `-c`.
 - `=`/`X` CIGAR reads are counted like `M` instead of dropped.
 
@@ -13,8 +21,8 @@ Other fixes:
 - A GTF or mask that cannot be read, and a GTF without exon records, stop the run instead of giving an empty matrix.
 - `runbd` finds the MEX whitelist beside a bare BAM name and reads deflated archives; an archive it cannot use is an error.
 - `run10x` and `runbd` gain the checkpoint, resume, batch and telemetry options of `run`.
-- `run` refuses several BAMs without `-c`, and equal BAM file names with `-c`.
-- Remove `--metadatatable`/`-s` and `--dump`/`-d`, which did nothing; `run10x` rejects `--min-molecules`; in `runbd`, `--output` wins over `--sampleid`.
+- Several BAMs now need `-c`, and their file names must differ.
+- `run10x` rejects `--min-molecules`; in `runbd`, `--output` wins over `--sampleid`.
 - A misspelled `--logic` is a usage error; `write-output` accepts a bare checkpoint name.
 - Reclaimable file cache no longer counts against the cgroup memory budget, and the "molitems trashed" warning counts only rejected molecules.
 

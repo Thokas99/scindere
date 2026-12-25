@@ -11,7 +11,7 @@ title: Output and checkpoint recovery
 | `<out>/<sample>.counts/` | Checkpoint |
 | `<bam-dir>/cellsorted_<name>.bam` | Barcode-sorted copy of the input, with `.sort.json` and `.sort.lock` files |
 
-The default `<out>` is `velocyto/` beside the BAM. `run-smartseq2` writes no sorted copy.
+The default `<out>` is `velocyto/` beside the BAM. `run -c` writes no sorted copy.
 
 ## H5AD
 

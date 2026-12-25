@@ -36,9 +36,8 @@ the example into a checkout of `84ca23c` and build it there.
 
 ## Earlier synthetic storage records
 
-The [count-storage example](https://github.com/Thokas99/scindere/blob/main/examples/count_storage_bench.rs) writes
-synthetic matrices with one nonzero per layer per cell. These preserved JSON
-records measure storage paths and child-process resource use; they do not model
+These preserved JSON records, from synthetic matrices with one nonzero per layer
+per cell, measure storage paths and child-process resource use; they do not model
 BAM parsing, representative sequencing data, or whole-job memory:
 
 - [Dense storage, 3,000 × 10,000](../../../benchmarks/results/dense-3000x10000.json)
@@ -125,4 +124,6 @@ Run each measurement in a fresh output directory with
 Use `--count-threads 1` or `--count-threads 4` for the modified binary. For the
 baseline, build Scindere at `ed95a5e` and omit `--count-threads`. Keep all other
 options and fixture files the same; the JSON file records the exact common
-settings and raw measurements.
+settings and raw measurements. It was recorded with `--output-format both`;
+Loom output has since been removed, so omit that flag. New timings are not
+comparable with the recorded ones.

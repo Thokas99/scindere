@@ -30,7 +30,7 @@ This page tracks implemented work, remaining work and the evidence required to c
 ## 5. Scientific diagnostics and reporting — Implemented; performance validation limited
 
 - **Implemented:** Stable record-, alignment- and molecule-level reason identifiers; accepted ambiguous/workflow layer outcomes; bounded run/sample aggregation; v2-compatible committed diagnostics sidecar and partial legacy recovery; offline versioned JSON report; checkpoint, H5AD provenance; matrix and accounting reconciliation.
-- **Evidence:** Synthetic BAM regressions exercise all eight accepted mode names, known intron exclusions, malformed tags, interrupted sidecar writes, legacy v2 checkpoints, repeated offline export and both output formats. A 200,000-read synthetic benchmark compares the existing compact-evidence baseline to diagnostics-enabled counting; results and scope are recorded in the [benchmark report](https://thokas99.github.io/scindere/docs/reference/benchmarks/).
+- **Evidence:** Synthetic BAM regressions exercise all eight accepted mode names, known intron exclusions, malformed tags, interrupted sidecar writes, legacy v2 checkpoints and repeated offline export. A 200,000-read synthetic benchmark compares the existing compact-evidence baseline to diagnostics-enabled counting; results and scope are recorded in the [benchmark report](https://thokas99.github.io/scindere/docs/reference/benchmarks/).
 - **Remaining:** Validate counting overhead and peak memory with representative production BAMs and benchmark output/report generation on realistic multi-sample checkpoints. Synthetic measurements do not close those production gates.
 - **Specification:** [Scientific diagnostics](https://thokas99.github.io/scindere/docs/user-guide/diagnostics/).
 

@@ -21,7 +21,7 @@ analysis but does not infer velocity; molecule classification follows velocyto.
 
 ## Install
 
-You need Rust 1.89 or newer, HDF5 development libraries and, on Unix-like hosts, `pkg-config`. See the [installation guide](https://thokas99.github.io/scindere/docs/getting-started/installation/).
+You need Rust 1.89 or newer. No system HDF5 library is needed. See the [installation guide](https://thokas99.github.io/scindere/docs/getting-started/installation/).
 
 ~~~sh
 cargo install --locked --git https://github.com/Thokas99/scindere --branch main
@@ -52,7 +52,7 @@ Each run writes an H5AD file with `spliced`, `unspliced` and `ambiguous` layers,
 ## Documentation
 
 - [Quick start](https://thokas99.github.io/scindere/docs/getting-started/quick-start/): inspect, count, open in Python, resume
-- [Supported workflows](https://thokas99.github.io/scindere/docs/getting-started/supported-workflows/): 10x, BD Rhapsody, DropEst, Smart-seq2, Slurm
+- [Supported workflows](https://thokas99.github.io/scindere/docs/getting-started/supported-workflows/): 10x, BD Rhapsody, Smart-seq2, Slurm
 - [Command reference](https://thokas99.github.io/scindere/docs/user-guide/configuration/): flags, defaults, coming from velocyto
 - [Output and recovery](https://thokas99.github.io/scindere/docs/user-guide/output/)
 - [Benchmarks](https://thokas99.github.io/scindere/docs/reference/benchmarks/): synthetic workloads only; they do not establish production performance

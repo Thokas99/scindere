@@ -7,17 +7,9 @@ Install Scindere from its Git repository. It is not published on crates.io.
 ## Requirements
 
 - Rust 1.89 or newer
-- HDF5 development headers and libraries
-- pkg-config on Unix-like build hosts
+- on Linux, a C linker (`build-essential` on Debian or Ubuntu)
 
-On Debian or Ubuntu:
-
-```sh
-sudo apt-get update
-sudo apt-get install -y build-essential libhdf5-dev pkg-config
-```
-
-The system HDF5 library is required even with `--no-default-features`. The executable links to it, so execution hosts need the HDF5 runtime library too. HTSlib and samtools are not needed.
+HDF5, HTSlib and samtools are not needed.
 
 ## Install from Git
 

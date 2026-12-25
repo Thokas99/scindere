@@ -9,37 +9,34 @@ title: Command reference
 | `run` | `BAM... GTF` | Count a generic BAM |
 | `run10x` | `FOLDER GTF` | Count a Cell Ranger sample |
 | `runbd` (`run-bd`) | `SAMPLE GTF` | Count BD Rhapsody WTA |
-| `run-dropest` | `BAM GTF` | Count a DropEst BAM |
-| `run-smartseq2` | `BAM... GTF` | Count one BAM per cell |
 | `inspect` | `BAM` | Report tags, write nothing |
 | `write-output` | `CHECKPOINT_DIR` | Export a completed checkpoint |
-| `dropest-bc-correct` | `BAM MAPPING` | Correct DropEst barcodes |
 
-`-v, --verbose` enables debug logs on every command. In the tables below, "counting commands" means the first five.
+`-v, --verbose` enables debug logs on every command. In the tables below, "counting commands" means the first three.
 
 ## Output
 
 !!! note "`-o` has two meanings"
 
-    On `run`, `run-dropest`, `run-smartseq2` and `write-output`, `-o` is `--outputfolder`. On `run10x` and `runbd`, `-o` is `--output`, a file.
+    On `run` and `write-output`, `-o` is `--outputfolder`. On `run10x` and `runbd`, `-o` is `--output`, a file.
 
 | Option | Commands | Effect |
 |---|---|---|
-| `--outputfolder DIR` | `run`, `run-dropest`, `run-smartseq2`, `write-output` | Output folder. Default: `velocyto/` beside the BAM. For `write-output`: the checkpoint's parent |
-| `--output FILE` | `run`, `run10x`, `runbd` | `.h5ad` path. Sets folder and sample name, over `--sampleid` |
+| `--outputfolder DIR` | `run`, `write-output` | Output folder. Default: `velocyto/` beside the BAM. For `write-output`: the checkpoint's parent |
+| `--output FILE` | `run`, `run10x`, `runbd` | Path ending in `.h5ad`. Sets folder and sample name, over `--sampleid` |
 | `-e, --sampleid NAME` | all counting commands except `run10x`; `write-output` | File stem and cell ID prefix |
 
-Without `--sampleid` or `--output`, `run10x` uses the folder name and `runbd` uses the BAM name. `run`, `run-dropest` and `run-smartseq2` use the BAM name plus a random suffix.
+Without `--sampleid` or `--output`, `run10x` uses the folder name and `runbd` uses the BAM name. `run` uses the BAM name plus a random suffix.
 
 ## Input and tags
 
 | Option | Commands | Effect |
 |---|---|---|
-| `-b, --bcfile FILE` | `run`, `runbd`, `run-dropest` | Barcode whitelist, one per line, plain or `.gz` |
+| `-b, --bcfile FILE` | `run`, `runbd` | Barcode whitelist, one per line, plain or `.gz` |
 | `--cb-tag TAG` | `run`, `run10x`, `runbd` | Cell-barcode tag. `run` also accepts `--cell-tag` |
 | `--ub-tag TAG` | `run`, `run10x`, `runbd` | UMI tag. `run` also accepts `--umi-tag` |
 | `--sample-tag TAG` | `run`, `runbd` | Tag naming the sample in a multi-sample BAM |
-| `-m, --mask GTF` | counting commands | Intervals to mask, such as repeats. `--repmask` on `run-dropest` and `run-smartseq2` |
+| `-m, --mask GTF` | counting commands | Intervals to mask, such as repeats. |
 | `--gtf GTF` | `runbd` | Annotation, instead of the positional argument |
 | `--cb-is-integer` | `run` | Read the cell barcode as an integer label |
 | `--putative-cell-tag TAG` | `run`, `runbd` | Count only reads with value `T`. `runbd` uses `CN`; pass `""` to disable |
@@ -50,7 +47,7 @@ Without `--sampleid` or `--output`, `run10x` uses the folder name and `runbd` us
 
 | Option | Commands | Effect |
 |---|---|---|
-| `-l, --logic NAME` | `run`, `run10x`, `runbd`, `run-dropest` | Classification rules, see below |
+| `-l, --logic NAME` | `run`, `run10x`, `runbd` | Classification rules, see below |
 | `-U, --without-umi` | `run` | Count reads instead of molecules |
 | `-u, --umi-extension MODE` | `run` | Extend the UMI with `no` (default), `chr`, `Gene` or `<N>bp`. |
 | `-M, --multimap` | `run`, `run10x` | Keep multi-mapping reads. Not recommended |
@@ -86,8 +83,8 @@ Cell IDs are `sampleid:barcode`, or `sampleid_sample:barcode` with `--sample-tag
 | `--threads N` | `run`, `run10x`, `runbd` | Counting workers, default 1. Also `--count-threads` |
 | `--memory SIZE` | `run`, `run10x`, `runbd` | Counting estimate ceiling such as `32G` or `512M`, default 512 MiB. Also `--count-memory-mb MIB` |
 | `--cell-batch-size N` | `run`, `run10x`, `runbd` | Raw barcodes per batch, default 100 |
-| `--samtools-threads N` | counting commands except `run-smartseq2` | Sort workers, default 16, capped by available CPUs |
-| `--samtools-memory MIB` | counting commands except `run-smartseq2` | Memory per sort chunk, default 2048 MiB |
+| `--samtools-threads N` | counting commands | Sort workers, default 16, capped by available CPUs |
+| `--samtools-memory MIB` | counting commands | Memory per sort chunk, default 2048 MiB |
 | `--checkpoint-dir DIR` | `run`, `run10x`, `runbd` | New checkpoint path. Default: `<outputfolder>/<sampleid>.counts` |
 | `--resume-from DIR` | `run`, `run10x`, `runbd` | Continue from a checkpoint |
 | `--telemetry-jsonl FILE` | `run`, `run10x`, `runbd` | Append phase, progress and resource events |
@@ -111,10 +108,10 @@ Telemetry records `resource_budget` events with the source, reserve and capacity
 | velocyto | Scindere |
 |---|---|
 | `velocyto run`, `run10x` | `scindere run`, `run10x` |
-| `run_smartseq2`, `run_dropest` | `run-smartseq2`, `run-dropest` |
-| `tools dropest_bc_correct` | `dropest-bc-correct`, reads a TSV instead of RDS |
+| `run_smartseq2` | `scindere run -c -U -l SmartSeq2` |
+| `run_dropest`, `tools dropest_bc_correct` | Not supported |
 | `-@, --samtools-threads` | `--samtools-threads` only |
-| Other output files | H5AD only |
+| `.loom` output | H5AD only |
 | `-v`, `-vv`, `-vvv` | `-v` only |
 
 - A `cellsorted_` BAM made by velocyto or samtools is not reused. Move it aside.

@@ -2,15 +2,14 @@
 title: Supported workflows
 ---
 
-All commands read position-sorted BAM files and an uncompressed GTF of the same genome. All of them except `run-smartseq2` first write a [barcode-sorted copy next to the BAM](quick-start.md#2-count).
+All commands read position-sorted BAM files and an uncompressed GTF of the same genome. All of them except [`run -c`](#smart-seq2) first write a [barcode-sorted copy next to the BAM](quick-start.md#2-count).
 
 | Workflow | Command | Inputs |
 |---|---|---|
 | Generic BAM | `run` | BAM, GTF, optional whitelist |
 | 10x Genomics | `run10x` | Cell Ranger sample folder, GTF |
 | BD Rhapsody WTA | `runbd` | Bioproduct BAM or pipeline folder, GTF |
-| DropEst | `run-dropest` | DropEst BAM, GTF, barcode list |
-| Smart-seq2 | `run-smartseq2` | One BAM per cell, GTF |
+| Smart-seq2 | `run -c` | One BAM per cell, GTF |
 
 ## Generic BAM
 
@@ -73,35 +72,15 @@ It reads the whitelist from `[sample]_RSEC_MolsPerCell_MEX.zip` beside the BAM, 
 
 Add `--sample-tag ST` only for a multiplexed BAM. Single-sample Bioproduct BAMs have no `ST` tag.
 
-## DropEst
-
-First correct barcodes with a two-column TSV (`original<TAB>corrected`). Export it from the DropEst RDS file in R:
-
-```r
-rds <- readRDS("file.rds")
-write.table(data.frame(names(rds$merge_targets), rds$merge_targets),
-            sep = "\t", quote = FALSE, col.names = FALSE, row.names = FALSE,
-            file = "mapping.tsv")
-```
-
-Then correct and count:
-
-```sh
-scindere dropest-bc-correct s1_possorted.bam mapping.tsv
-scindere run-dropest correct_s1_possorted.bam genes.gtf --bcfile barcodes_s1.tsv --outputfolder results --sampleid s1
-```
-
-The first command writes `correct_s1_possorted.bam` and `barcodes_s1.tsv`. The name after `barcodes_` is the BAM name up to its first `_`. Always pass that file with `--bcfile`: automatic lookup searches for a different name after correction.
-
 ## Smart-seq2
 
-One position-sorted BAM per cell. Reads are counted without UMIs.
+One position-sorted BAM per cell, each with a different file name. `-c` treats each file as one cell, `-U` counts reads instead of UMIs.
 
 ```sh
-scindere run-smartseq2 cells/*.bam genes.gtf --outputfolder results --sampleid plate
+scindere run -c -U -l SmartSeq2 cells/*.bam genes.gtf --outputfolder results --sampleid plate
 ```
 
-Cell IDs are `plate:<BAM file name>`. The output has an extra `spanning` layer. Cells with 80 or fewer spliced plus unspliced counts are dropped, and this command has no flag to change that.
+Cell IDs are `plate:<BAM file name>`. The output has an extra `spanning` layer. Cells with 80 or fewer spliced plus unspliced counts are dropped, unless you set `--min-molecules`.
 
 ## Slurm and Apptainer
 
