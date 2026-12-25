@@ -12,6 +12,8 @@ pub struct FeatureIndex {
     pub ivls: Vec<Feature>,
     pub iidx: usize,
     pub maxiidx: usize,
+    /// Running maximum of interval ends, to jump a cursor over a gap without a walk.
+    max_end: Vec<i64>,
 }
 
 impl FeatureIndex {
@@ -19,10 +21,30 @@ impl FeatureIndex {
     pub fn new(mut ivls: Vec<Feature>) -> Self {
         ivls.sort();
         let maxiidx = if ivls.is_empty() { 0 } else { ivls.len() - 1 };
+        let max_end = ivls
+            .iter()
+            .scan(i64::MIN, |max, ivl| {
+                *max = ivl.end.max(*max);
+                Some(*max)
+            })
+            .collect();
         FeatureIndex {
             ivls,
             iidx: 0,
             maxiidx,
+            max_end,
+        }
+    }
+
+    /// Advances a cursor past the intervals that end before the read starts.
+    fn seek(&self, cursor: &mut usize, read: &Read) {
+        if self.ivls[*cursor].ends_upstream_of(read) {
+            // jump the gap: walking it costs one pass over the annotation per barcode
+            let first = self.max_end.partition_point(|&end| end < read.pos);
+            *cursor = (*cursor).max(first.min(self.maxiidx));
+            while *cursor < self.maxiidx && self.ivls[*cursor].ends_upstream_of(read) {
+                *cursor += 1;
+            }
         }
     }
 
@@ -49,10 +71,7 @@ impl FeatureIndex {
             return false;
         }
 
-        // Advance iidx past intervals that end before the read starts
-        while *cursor < self.maxiidx && self.ivls[*cursor].ends_upstream_of(read) {
-            *cursor += 1;
-        }
+        self.seek(cursor, read);
 
         for segment in &read.segments {
             let mut segment_matchtype: u8 = 0;
@@ -176,67 +195,43 @@ impl FeatureIndex {
         cursor: &mut usize,
         read: &Read,
     ) -> Vec<CompactSegmentMatch> {
-        let mut mapping_record = Vec::new();
         if self.ivls.is_empty() {
-            return mapping_record;
+            return Vec::new();
         }
 
-        while *cursor < self.maxiidx && self.ivls[*cursor].ends_upstream_of(read) {
-            *cursor += 1;
-        }
+        self.seek(cursor, read);
 
+        // (transcript, interval, segment): small tuples until the survivors are known
+        let mut hits: Vec<(usize, usize, (i64, i64))> = Vec::new();
         for segment in read.segments.iter() {
             let mut i = *cursor;
             while i < self.maxiidx && self.ivls[i].doesnt_start_after(*segment) {
                 let seg_len = segment.1 - segment.0;
-                if self.ivls[i].intersects(*segment, MIN_FLANK)
-                    && seg_len > MIN_FLANK
-                    && self.ivls[i].transcript_model_idx.is_some()
-                {
-                    mapping_record.push(SegmentMatch::new(
-                        *segment,
-                        i,
-                        read.is_spliced(),
-                        self.ivls[i].clone(),
-                    ));
+                if self.ivls[i].intersects(*segment, MIN_FLANK) && seg_len > MIN_FLANK {
+                    if let Some(transcript_idx) = self.ivls[i].transcript_model_idx {
+                        hits.push((transcript_idx, i, *segment));
+                    }
                 }
                 i += 1;
             }
         }
 
-        let mut transcript_stats = HashMap::new();
-        for matched in &mapping_record {
-            let transcript_idx = matched
-                .feature
-                .transcript_model_idx
-                .expect("overlap evidence has a transcript model");
-            let stats = transcript_stats.entry(transcript_idx).or_insert((0, true));
-            stats.0 += 1;
-            stats.1 &= SegmentMatch::skip_makes_sense_for(
-                matched.segment,
-                matched.is_spliced,
-                &matched.feature,
-            );
+        // stable: hits of one transcript stay in segment, then interval order
+        hits.sort_by_key(|hit| hit.0);
+        let transcripts = || hits.chunk_by(|a, b| a.0 == b.0);
+        let max_n_segments = transcripts().map(<[_]>::len).max().unwrap_or(0);
+        let spliced = read.is_spliced();
+        let mut mapping_record = Vec::with_capacity(hits.len());
+        for run in transcripts().filter(|run| {
+            run.len() == max_n_segments
+                && run.iter().all(|&(_, i, segment)| {
+                    SegmentMatch::skip_makes_sense_for(segment, spliced, &self.ivls[i])
+                })
+        }) {
+            mapping_record.extend(run.iter().map(|&(_, i, segment)| {
+                SegmentMatch::new(segment, i, spliced, self.ivls[i].clone())
+            }));
         }
-        let max_n_segments = transcript_stats
-            .values()
-            .map(|(count, _)| *count)
-            .max()
-            .unwrap_or(0);
-        mapping_record.retain(|matched| {
-            let transcript_idx = matched
-                .feature
-                .transcript_model_idx
-                .expect("overlap evidence has a transcript model");
-            let (count, valid) = transcript_stats[&transcript_idx];
-            count == max_n_segments && valid
-        });
-        mapping_record.sort_by_key(|matched| {
-            matched
-                .feature
-                .transcript_model_idx
-                .expect("overlap evidence has a transcript model")
-        });
         mapping_record
     }
 }
@@ -326,6 +321,35 @@ mod tests {
         assert!(compact_index
             .find_overlapping_ivls_compact(&invalid_splice)
             .is_empty());
+    }
+
+    #[test]
+    fn seek_stops_where_a_walk_would() {
+        let spans = [
+            (1, 900),
+            (5, 10),
+            (20, 30),
+            (25, 950),
+            (960, 970),
+            (980, 990),
+        ];
+        let fidx = FeatureIndex::new(
+            spans
+                .iter()
+                .map(|&(start, end)| Feature::new(start, end, b'e', 1, Some(0)))
+                .collect(),
+        );
+        let (mut walked, mut kept) = (0, 0);
+        for pos in 0..1000 {
+            let read = make_read(pos, vec![(pos, pos + 10)], false);
+            while walked < fidx.maxiidx && fidx.ivls[walked].ends_upstream_of(&read) {
+                walked += 1;
+            }
+            let mut fresh = 0;
+            fidx.seek(&mut fresh, &read);
+            fidx.seek(&mut kept, &read);
+            assert_eq!((fresh, kept), (walked, walked), "pos {pos}");
+        }
     }
 
     #[test]

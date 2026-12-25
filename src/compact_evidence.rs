@@ -61,6 +61,13 @@ impl CompactMolitem {
         self.mappings = Some(existing);
     }
 
+    /// Heap held by the evidence, for the counting memory estimate.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.mappings.as_ref().map_or(0, |mappings| {
+            mappings.capacity() * std::mem::size_of::<CompactSegmentMatch>()
+        }) + self.transcript_indices.capacity() * std::mem::size_of::<usize>()
+    }
+
     pub(crate) fn materialize(self) -> Molitem {
         let Some(segments) = self.mappings else {
             return Molitem {

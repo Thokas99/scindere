@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Counting at the default `--count-memory-mb 512` goes much further: far fewer checkpoint batches.
+- Counting allocates less per read, and loading the GTF takes about half as long.
+- The sorted BAM is compressed at level 6 instead of 7: the sort is faster and the file slightly larger.
+- Per-batch count log lines moved from debug to trace.
+
 ## Scindere 0.3.0 - H5AD only, faster, fewer silent errors
 
 Faster BAM sort and counting: on 15 million real 10x reads a full run fell from 251-282 s to 132-141 s and peak memory from 2.9 to 2.1 GB, with identical count layers (shared 4-core VM, `--count-memory-mb 4096`).

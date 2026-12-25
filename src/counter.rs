@@ -2,11 +2,13 @@
 //! Core BAM counting pipeline. pysam → noodles (pure Rust, behind "bam" feature).
 
 use anyhow::Context;
-use log::{debug, warn};
+use log::{debug, trace, warn};
 #[cfg(feature = "bam")]
 use ndarray::ShapeBuilder;
 use rand::Rng;
 use regex::Regex;
+#[cfg(feature = "bam")]
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::BufRead;
 #[cfg(feature = "bam")]
@@ -32,7 +34,6 @@ use noodles_bam as bam;
 use noodles_bam::Record;
 #[cfg(feature = "bam")]
 use noodles_sam::alignment::record::cigar::op::Kind;
-#[cfg(feature = "bam")]
 use rayon::prelude::*;
 
 pub struct ExInCounter {
@@ -788,11 +789,16 @@ impl ExInCounter {
         gene_order: &[String],
     ) {
         debug!("Assigning indexes to genes");
+        // Group once; a scan of all transcripts per gene is quadratic.
+        let mut by_gene: HashMap<&str, Vec<&TranscriptModel>> = HashMap::new();
+        for tm in features.values() {
+            by_gene.entry(&tm.geneid).or_default().push(tm);
+        }
         // Iterate in GTF-encounter order so gene indices match Python exactly.
         // gene_order[i] is the gene ID whose first transcript appeared i-th in the sorted GTF.
         for trmodel in gene_order
             .iter()
-            .flat_map(|gid| features.values().filter(move |tm| &tm.geneid == gid))
+            .flat_map(|gid| by_gene.get(gid.as_str()).into_iter().flatten())
         {
             if let Some(gi) = self.genes.get_mut(&trmodel.geneid) {
                 if gi.start > trmodel.start() {
@@ -924,11 +930,11 @@ impl ExInCounter {
         // then sort indices O(n log n) comparing only those small keys.
         // The old sort_by(sorting_key) re-parsed and cloned each line on every comparison
         // call — O(n log n) full-line clones — which dominated runtime for large GTFs.
-        let sort_keys: Vec<(String, bool, i64)> = raw_lines
+        let sort_keys: Vec<(&str, bool, i64)> = raw_lines
             .iter()
             .map(|line| {
                 let mut it = line.splitn(8, '\t');
-                let chrom = it.next().unwrap_or("").to_string();
+                let chrom = it.next().unwrap_or("");
                 let _ = it.next(); // source
                 let _ = it.next(); // feature
                 let pos: i64 = it.next().unwrap_or("0").parse().unwrap_or(0);
@@ -943,7 +949,7 @@ impl ExInCounter {
         // Python's key is (chrom, strand_plus, start, full_line); for ties on the first three
         // fields the full line is compared lexicographically.  sort_unstable_by ignores ties,
         // which produces a different gene-encounter order for same-start exons.
-        order.sort_by(|&a, &b| {
+        order.par_sort_by(|&a, &b| {
             sort_keys[a]
                 .cmp(&sort_keys[b])
                 .then(raw_lines[a].cmp(&raw_lines[b]))
@@ -1004,21 +1010,11 @@ impl ExInCounter {
                     .and_then(|c| c.get(1))
                     .map(|m| m.as_str().to_string())
                     .unwrap_or_default();
-                let trname = regex_trname
-                    .captures(tags)
-                    .and_then(|c| c.get(1))
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_else(|| trid.clone());
                 let geneid = regex_geneid
                     .captures(tags)
                     .and_then(|c| c.get(1))
                     .map(|m| m.as_str().to_string())
                     .unwrap_or_default();
-                let genename = regex_genename
-                    .captures(tags)
-                    .and_then(|c| c.get(1))
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_else(|| geneid.clone());
                 let exonno_str = regex_exonno
                     .captures(tags)
                     .and_then(|c| c.get(1))
@@ -1036,6 +1032,16 @@ impl ExInCounter {
                     gene_order.push(geneid.clone());
                 }
                 let tm = features.entry(trid.clone()).or_insert_with(|| {
+                    let trname = regex_trname
+                        .captures(tags)
+                        .and_then(|c| c.get(1))
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_else(|| trid.clone());
+                    let genename = regex_genename
+                        .captures(tags)
+                        .and_then(|c| c.get(1))
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_else(|| geneid.clone());
                     TranscriptModel::new(
                         trid.clone(),
                         trname,
@@ -1882,7 +1888,7 @@ impl ExInCounter {
             }
             let mut next_cell_key = r_opt
                 .as_ref()
-                .map(|read| format!("{}|{}", read.sample, read.bc));
+                .map(|read| [&read.sample, "|", &read.bc].concat());
             let mut projected_memory = batch_memory;
             let next_read_bytes = r_opt.as_ref().map(estimated_read_bytes).unwrap_or(0);
             if let Some(read) = &r_opt {
@@ -2434,7 +2440,10 @@ impl ExInCounter {
             .enumerate()
             .map(|(index, barcode)| (barcode.as_str(), index))
             .collect();
-        reads.sort_by(|a, b| a.bc.cmp(&b.bc));
+        // position within barcode: sample columns of a retried barcode follow this order
+        reads.sort_by(|a, b| {
+            (&a.bc, &a.chrom, a.start(), a.end()).cmp(&(&b.bc, &b.chrom, b.start(), b.end()))
+        });
         let mut ranges = Vec::with_capacity(barcode_order.len());
         let retry_index_bytes = barcode_order.len().saturating_mul(
             std::mem::size_of::<(&str, usize)>().saturating_add(std::mem::size_of::<(
@@ -2534,7 +2543,8 @@ impl ExInCounter {
         Ok(())
     }
 
-    /// Dispatch to stranded / non_stranded batch counting.
+    /// Counts one raw barcode at a time: molecules never span raw barcodes, so
+    /// molecule evidence is held for only one of them, however large the batch.
     #[cfg(feature = "bam")]
     fn count_cell_batch_inner(
         &self,
@@ -2543,60 +2553,77 @@ impl ExInCounter {
         memory: BatchMemory,
         diagnostics: &mut DiagnosticsDelta,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
-        let mut cursors = IndexCursors::default();
-        if self.logic.stranded() {
-            if self.logic.accept_discordant() {
-                self.count_cell_batch_stranded_discordant_inner(
-                    cell_order,
-                    reads_to_count,
-                    memory,
-                    diagnostics,
-                    &mut cursors,
-                )
+        memory.check("dense_scratch_checkpoint_conversion")?;
+        let shape = (self.geneid2ix.len(), cell_order.len());
+        let mut layers: HashMap<String, ndarray::Array2<u32>> = self
+            .logic
+            .layers()
+            .iter()
+            // column-major: consumers walk one cell (column) at a time
+            .map(|name| (name.to_string(), ndarray::Array2::zeros(shape.f())))
+            .collect();
+        let bc2idx: HashMap<&str, usize> = cell_order
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| (cell.as_str(), i))
+            .collect();
+
+        let (mut molecules, mut failures) = (0usize, 0usize);
+        for reads in reads_to_count.chunk_by_mut(|a, b| a.bc == b.bc) {
+            let collect = if !self.logic.stranded() {
+                Self::count_cell_batch_non_stranded_inner
+            } else if self.logic.accept_discordant() {
+                Self::count_cell_batch_stranded_discordant_inner
             } else {
-                self.count_cell_batch_stranded_inner(
-                    cell_order,
-                    reads_to_count,
-                    memory,
-                    diagnostics,
-                    &mut cursors,
-                )
-            }
-        } else {
-            self.count_cell_batch_non_stranded_inner(
-                cell_order,
-                reads_to_count,
+                Self::count_cell_batch_stranded_inner
+            };
+            let molitems = collect(
+                self,
+                reads,
                 memory,
                 diagnostics,
-                &mut cursors,
-            )
+                &mut IndexCursors::default(),
+            )?;
+            molecules += molitems.len();
+            failures += self.count_molecules(molitems, &bc2idx, &mut layers, diagnostics)?;
         }
+        debug!("logic.count results: molecules={molecules} failures={failures}");
+        if molecules > 0 && failures > molecules / 4 {
+            warn!(
+                "More than 25% ({:.1}%) of molitems trashed",
+                100.0 * failures as f64 / molecules as f64
+            );
+        }
+        Ok((layers, cell_order.to_vec()))
     }
 
     /// Python: _count_cell_batch_stranded
     #[cfg(feature = "bam")]
     fn count_cell_batch_stranded_inner<'a>(
         &'a self,
-        cell_order: &[String],
         reads_to_count: &mut [Read],
         mut memory: BatchMemory,
         diagnostics: &mut DiagnosticsDelta,
         cursors: &mut IndexCursors<'a>,
-    ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
+    ) -> anyhow::Result<HashMap<String, CompactMolitem>> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
-        reads_to_count
-            .sort_by(|a, b| (&a.chrom, a.start(), a.end()).cmp(&(&b.chrom, b.start(), b.end())));
+        // sort references: moving whole `Read`s is a visible cost
+        let mut sorted: Vec<&Read> = reads_to_count.iter().collect();
+        sorted.sort_by(|a, b| (&a.chrom, a.start(), a.end()).cmp(&(&b.chrom, b.start(), b.end())));
         let mut repeats_reads_count = 0usize;
         let mut no_key_count = 0usize;
         let mut no_overlap_count = 0usize;
         let mut mapped_count = 0usize;
-        for r in reads_to_count.iter() {
+        let mut cs_key = String::new();
+        for r in sorted {
             let sample = if r.sample.is_empty() {
                 self.sampleid.as_str()
             } else {
                 r.sample.as_str()
             };
-            let cs_key = format!("{}{}", r.chrom, r.strand);
+            cs_key.clear();
+            cs_key.push_str(&r.chrom);
+            cs_key.push(r.strand);
             let mask_enclosed = has_enclosing_mask(&self.mask_indexes, cursors, &cs_key, r);
             if mask_enclosed {
                 repeats_reads_count += 1;
@@ -2610,53 +2637,38 @@ impl ExInCounter {
                 continue;
             }
             let mappings_record = find_feature_overlaps(&self.feature_indexes, cursors, &cs_key, r);
-            charge_compact_mapping(&mappings_record, &mut memory)?;
             if !mappings_record.is_empty() {
                 diagnostics.mapped_alignment(Some(sample))?;
-                let bcumi = format!("{}|{}${}", r.sample, r.bc, r.umi);
-                molitems
-                    .entry(bcumi)
-                    .or_default()
-                    .add_mapping(mappings_record);
+                let bcumi = [&r.sample, "|", &r.bc, "$", &r.umi].concat();
+                add_evidence(&mut molitems, bcumi, mappings_record, &mut memory)?;
                 mapped_count += 1;
             } else {
                 no_overlap_count += 1;
                 diagnostics.alignment_filtered(Some(sample), AlignmentFilter::NoFeatureOverlap)?;
             }
         }
-        if no_key_count > 0 {
-            let example_key = reads_to_count
-                .iter()
-                .map(|r| format!("{}{}", r.chrom, r.strand))
-                .find(|k| !self.feature_indexes.contains_key(k));
-            let idx_keys: Vec<&String> = self.feature_indexes.keys().collect();
-            debug!(
-                "Missing cs_key example: {example_key:?}; index keys (first 4): {:?}",
-                &idx_keys[..idx_keys.len().min(4)]
-            );
-        }
-        debug!(
+        trace!(
             "batch: {repeats_reads_count} repeat-masked, {no_key_count} no-key, \
                 {no_overlap_count} no-overlap, {mapped_count} mapped"
         );
-        self.finalize_batch(cell_order, molitems, memory, diagnostics)
+        Ok(molitems)
     }
 
     /// Python: _count_cell_batch_stranded_discordant
     #[cfg(feature = "bam")]
     fn count_cell_batch_stranded_discordant_inner<'a>(
         &'a self,
-        cell_order: &[String],
         reads_to_count: &mut [Read],
         mut memory: BatchMemory,
         diagnostics: &mut DiagnosticsDelta,
         cursors: &mut IndexCursors<'a>,
-    ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
+    ) -> anyhow::Result<HashMap<String, CompactMolitem>> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
-        reads_to_count
-            .sort_by(|a, b| (&a.chrom, a.start(), a.end()).cmp(&(&b.chrom, b.start(), b.end())));
+        // sort references: moving whole `Read`s is a visible cost
+        let mut sorted: Vec<&Read> = reads_to_count.iter().collect();
+        sorted.sort_by(|a, b| (&a.chrom, a.start(), a.end()).cmp(&(&b.chrom, b.start(), b.end())));
         let mut repeats_reads_count = 0usize;
-        for r in reads_to_count.iter() {
+        for r in sorted {
             let sample = if r.sample.is_empty() {
                 self.sampleid.as_str()
             } else {
@@ -2676,7 +2688,6 @@ impl ExInCounter {
             } else {
                 find_feature_overlaps(&self.feature_indexes, cursors, &cs_key, r)
             };
-            charge_compact_mapping(&mappings_record, &mut memory)?;
             if mappings_record.is_empty() {
                 if mask_enclosed {
                     diagnostics.alignment_filtered(Some(sample), AlignmentFilter::RepeatMasked)?;
@@ -2694,32 +2705,29 @@ impl ExInCounter {
                 diagnostics.mapped_alignment(Some(sample))?;
             }
             if !mappings_record.is_empty() {
-                let bcumi = format!("{}|{}${}", r.sample, r.bc, r.umi);
-                molitems
-                    .entry(bcumi)
-                    .or_default()
-                    .add_mapping(mappings_record);
+                let bcumi = [&r.sample, "|", &r.bc, "$", &r.umi].concat();
+                add_evidence(&mut molitems, bcumi, mappings_record, &mut memory)?;
             }
         }
-        debug!("{repeats_reads_count} reads not considered because fully enclosed in repeat masked regions");
-        self.finalize_batch(cell_order, molitems, memory, diagnostics)
+        trace!("{repeats_reads_count} reads not considered because fully enclosed in repeat masked regions");
+        Ok(molitems)
     }
 
     /// Python: _count_cell_batch_non_stranded
     #[cfg(feature = "bam")]
     fn count_cell_batch_non_stranded_inner<'a>(
         &'a self,
-        cell_order: &[String],
         reads_to_count: &mut [Read],
         mut memory: BatchMemory,
         diagnostics: &mut DiagnosticsDelta,
         cursors: &mut IndexCursors<'a>,
-    ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
+    ) -> anyhow::Result<HashMap<String, CompactMolitem>> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
-        reads_to_count
-            .sort_by(|a, b| (&a.chrom, a.start(), a.end()).cmp(&(&b.chrom, b.start(), b.end())));
+        // sort references: moving whole `Read`s is a visible cost
+        let mut sorted: Vec<&Read> = reads_to_count.iter().collect();
+        sorted.sort_by(|a, b| (&a.chrom, a.start(), a.end()).cmp(&(&b.chrom, b.start(), b.end())));
         let mut repeats_reads_count = 0usize;
-        for r in reads_to_count.iter() {
+        for r in sorted {
             let sample = if r.sample.is_empty() {
                 self.sampleid.as_str()
             } else {
@@ -2735,18 +2743,13 @@ impl ExInCounter {
                 continue;
             }
             let mappings_record = find_feature_overlaps(&self.feature_indexes, cursors, &cs_key, r);
-            charge_compact_mapping(&mappings_record, &mut memory)?;
             let has_forward_mapping = !mappings_record.is_empty();
             if !mappings_record.is_empty() {
-                let bcumi = format!("{}|{}${}", r.sample, r.bc, r.umi);
-                molitems
-                    .entry(bcumi)
-                    .or_default()
-                    .add_mapping(mappings_record);
+                let bcumi = [&r.sample, "|", &r.bc, "$", &r.umi].concat();
+                add_evidence(&mut molitems, bcumi, mappings_record, &mut memory)?;
             }
             let mappings_record_r =
                 find_feature_overlaps(&self.feature_indexes, cursors, &cs_rev_key, r);
-            charge_compact_mapping(&mappings_record_r, &mut memory)?;
             let has_mapping = has_forward_mapping || !mappings_record_r.is_empty();
             if !has_mapping {
                 let has_index = self.feature_indexes.contains_key(&cs_key)
@@ -2763,49 +2766,24 @@ impl ExInCounter {
                 diagnostics.mapped_alignment(Some(sample))?;
             }
             if !mappings_record_r.is_empty() {
-                let bcumi = format!("{}|{}${}", r.sample, r.bc, r.umi);
-                molitems
-                    .entry(bcumi)
-                    .or_default()
-                    .add_mapping(mappings_record_r);
+                let bcumi = [&r.sample, "|", &r.bc, "$", &r.umi].concat();
+                add_evidence(&mut molitems, bcumi, mappings_record_r, &mut memory)?;
             }
         }
-        debug!("{repeats_reads_count} reads in repeat masked regions");
-        self.finalize_batch(cell_order, molitems, memory, diagnostics)
+        trace!("{repeats_reads_count} reads in repeat masked regions");
+        Ok(molitems)
     }
 
-    /// Shared finalization: run logic.count for each molitem, return layer columns.
+    /// Adds one raw barcode's molecules to the batch columns; returns the rejected count.
     #[cfg(feature = "bam")]
-    fn finalize_batch(
+    fn count_molecules(
         &self,
-        cell_order: &[String],
         molitems: HashMap<String, CompactMolitem>,
-        mut memory: BatchMemory,
+        bc2idx: &HashMap<&str, usize>,
+        dict_layers_columns: &mut HashMap<String, ndarray::Array2<u32>>,
         diagnostics: &mut DiagnosticsDelta,
-    ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
-        let n_genes = self.geneid2ix.len();
-        let n_cells = cell_order.len();
-        memory.dense_bytes = estimated_dense_bytes(n_genes, n_cells, self.logic.layers().len());
-        memory.check("dense_scratch_checkpoint_conversion")?;
-        let mut dict_layers_columns: HashMap<String, ndarray::Array2<u32>> = HashMap::new();
-        for layer_name in self.logic.layers() {
-            dict_layers_columns.insert(
-                layer_name.to_string(),
-                // column-major: consumers walk one cell (column) at a time
-                ndarray::Array2::zeros((n_genes, n_cells).f()),
-            );
-        }
-        let bc2idx: HashMap<String, usize> = cell_order
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, bc)| (bc, i))
-            .collect();
-
+    ) -> anyhow::Result<usize> {
         let mut failures = 0usize;
-        let mut ok = 0usize;
-        let mut skipped_bc = 0usize;
-        let n_molitems = molitems.len();
         for (bcumi, molitem) in molitems {
             let bc = bcumi.split('$').next().unwrap_or("");
             let sample = bc.split_once('|').map(|(sample, _)| sample).unwrap_or("");
@@ -2821,7 +2799,7 @@ impl ExInCounter {
                 self.logic.count_with_diagnostics(
                     &molitem,
                     bcidx,
-                    &mut dict_layers_columns,
+                    dict_layers_columns,
                     &self.geneid2ix,
                     &self.tms_flat,
                     &mut observed,
@@ -2835,32 +2813,18 @@ impl ExInCounter {
                         .unwrap_or(ClassificationOutcome::Unobserved),
                     None => ClassificationOutcome::Unobserved,
                 };
-                match outcome {
-                    ClassificationOutcome::Rejected(_) => failures += 1,
-                    _ => ok += 1,
+                if matches!(outcome, ClassificationOutcome::Rejected(_)) {
+                    failures += 1;
                 }
                 diagnostics.classification(Some(sample), outcome)?;
             } else {
-                skipped_bc += 1;
                 diagnostics.classification(
                     Some(sample),
                     ClassificationOutcome::Rejected(ClassificationRejection::CellIdentityMissing),
                 )?;
             }
         }
-        debug!("logic.count results: ok={ok} failures={failures} skipped_bc={skipped_bc}");
-        if n_molitems > 0 && failures > n_molitems / 4 {
-            warn!(
-                "More than 25% ({:.1}%) of molitems trashed",
-                100.0 * failures as f64 / n_molitems as f64
-            );
-        }
-
-        let mut idx2bc: Vec<(String, usize)> = bc2idx.into_iter().collect();
-        idx2bc.sort_by_key(|(_, i)| *i);
-        let list_bcs: Vec<String> = idx2bc.into_iter().map(|(bc, _)| bc).collect();
-
-        Ok((dict_layers_columns, list_bcs))
+        Ok(failures)
     }
 
     /// UMI extraction dispatch
@@ -3164,37 +3128,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn genes_are_indexed_in_gtf_order_across_their_transcripts() {
+        // Gene b comes first in the file; gene a's transcripts sit either side of b's by ID.
+        let gtf: String = [("b", "t2", 100), ("a", "t3", 300), ("a", "t1", 500)]
+            .iter()
+            .map(|(gene, tr, start)| {
+                format!("1\tt\texon\t{start}\t{}\t.\t+\t.\tgene_id \"{gene}\"; transcript_id \"{tr}\"; exon_number \"1\";\n", start + 99)
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("genes.gtf");
+        std::fs::write(&path, gtf).unwrap();
+        let mut counter = make_counter();
+        counter
+            .read_transcriptmodels(path.to_str().unwrap())
+            .unwrap();
+        assert_eq!((counter.geneid2ix["b"], counter.geneid2ix["a"]), (0, 1));
+        assert_eq!(
+            (counter.genes["a"].start, counter.genes["a"].end),
+            (300, 599)
+        );
+    }
+
     // ── h5ad output ───────────────────────────────────────────────────────────
 
     #[cfg(feature = "bam")]
     #[test]
-    fn empty_compact_mapping_does_not_consume_evidence_budget() {
-        let mut memory = BatchMemory::new(17, 17);
-        charge_compact_mapping(&Vec::new(), &mut memory).unwrap();
-        assert_eq!(memory.evidence_bytes, 0);
+    fn evidence_charge_tracks_what_molecules_retain() {
+        let mapping = |transcript| {
+            vec![CompactSegmentMatch::new(
+                (10, 19),
+                0,
+                false,
+                Feature::new(1, 100, b'e', 1, Some(transcript)),
+            )]
+        };
+        let mut molitems = HashMap::new();
+        let mut memory = BatchMemory::new(1 << 20, 1 << 20);
+        add_evidence(&mut molitems, "a".into(), Vec::new(), &mut memory).unwrap();
+        assert_eq!((molitems.len(), memory.evidence_bytes), (0, 0));
+        add_evidence(&mut molitems, "a".into(), mapping(1), &mut memory).unwrap();
+        let one = memory.evidence_bytes;
+        add_evidence(&mut molitems, "a".into(), mapping(1), &mut memory).unwrap();
+        assert!(memory.evidence_bytes > one);
+        // A disjoint transcript set releases the molecule's evidence.
+        add_evidence(&mut molitems, "a".into(), mapping(2), &mut memory).unwrap();
+        assert!(memory.evidence_bytes < one);
+        let mut tiny = BatchMemory::new(1, 1);
+        assert!(add_evidence(&mut molitems, "b".into(), mapping(1), &mut tiny).is_err());
     }
 }
 
+/// Adds one read's evidence to its molecule and charges the heap retained, twice
+/// over for hash-table growth, allocator slack and the molecule being materialized.
 #[cfg(feature = "bam")]
-fn charge_compact_mapping(
-    mapping: &Vec<CompactSegmentMatch>,
+fn add_evidence(
+    molitems: &mut HashMap<String, CompactMolitem>,
+    bcumi: String,
+    mapping: Vec<CompactSegmentMatch>,
     memory: &mut BatchMemory,
 ) -> anyhow::Result<()> {
     if mapping.is_empty() {
         return Ok(());
     }
-    let transcript_count = mapping
-        .windows(2)
-        .filter(|pair| pair[0].feature.transcript_model_idx != pair[1].feature.transcript_model_idx)
-        .count()
-        .saturating_add(usize::from(!mapping.is_empty()));
-    let bytes = mapping
-        .capacity()
-        .saturating_mul(std::mem::size_of::<CompactSegmentMatch>())
-        .saturating_add(transcript_count.saturating_mul(std::mem::size_of::<usize>()))
-        .saturating_add(128);
+    let molecule = match molitems.entry(bcumi) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let bytes = std::mem::size_of::<(String, CompactMolitem)>() + entry.key().capacity();
+            memory.evidence_bytes = memory.evidence_bytes.saturating_add(2 * bytes);
+            entry.insert(CompactMolitem::default())
+        }
+    };
+    let before = molecule.heap_bytes();
+    molecule.add_mapping(mapping);
     memory.evidence_bytes = memory
         .evidence_bytes
-        .saturating_add(bytes.saturating_mul(4));
+        .saturating_sub(2 * before)
+        .saturating_add(2 * molecule.heap_bytes());
     memory.check("molecule_evidence")
 }

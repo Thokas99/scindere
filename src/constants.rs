@@ -15,7 +15,8 @@ pub const PATCH_INDELS: i64 = 3;
 pub const SPLIC_INACUR: i64 = 6;
 
 pub const LONGEST_INTRON_ALLOWED: i64 = 1_000_000;
-pub const BAM_COMPRESSION: u32 = 7;
+/// BGZF level of the published sorted BAM. 6 is the samtools default; 7 is zlib's slower matcher.
+pub const BAM_COMPRESSION: u32 = 6;
 
 /// Length of placeholder random UMI added when -U flag is set (complexity = 36 per unit length)
 pub const PLACEHOLDER_UMI_LEN: usize = 12;

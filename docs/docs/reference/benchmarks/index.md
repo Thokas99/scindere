@@ -119,8 +119,7 @@ cargo build --locked --release --all-features --bin scindere --example compact_e
 target/release/examples/compact_evidence_bench generate-cells /tmp/parallel.bam /tmp/genes.gtf 100000 1000
 ```
 
-Run each measurement in a fresh output directory with
-[`scripts/benchmark_quantification.py`](https://github.com/Thokas99/scindere/blob/main/scripts/benchmark_quantification.py).
+Run each measurement in a fresh output directory under `/usr/bin/time -v`.
 Use `--count-threads 1` or `--count-threads 4` for the modified binary. For the
 baseline, build Scindere at `ed95a5e` and omit `--count-threads`. Keep all other
 options and fixture files the same; the JSON file records the exact common

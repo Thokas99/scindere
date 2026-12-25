@@ -94,14 +94,14 @@ fn adaptive_fixture(dir: &Path) -> (String, String) {
 
 fn evidence_budget_fixture(dir: &Path) -> (String, String) {
     let gtf = dir.join("evidence.gtf");
-    std::fs::write(
-        &gtf,
-        concat!(
-            "chr1\ttest\texon\t100\t199\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"Gene1\"; exon_number \"1\";\n",
-            "chr1\ttest\texon\t300\t399\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"Gene1\"; exon_number \"2\";\n",
-        ),
-    )
-    .unwrap();
+    // Eight identical transcripts make each molecule's evidence big enough that one
+    // barcode overflows a three-worker share of 1 MiB but not the whole of it.
+    let exons: String = (1..=8)
+        .flat_map(|t| [(100, 199, 1), (300, 399, 2)].map(|(start, end, n)| {
+            format!("chr1\ttest\texon\t{start}\t{end}\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T{t}\"; gene_name \"Gene1\"; exon_number \"{n}\";\n")
+        }))
+        .collect();
+    std::fs::write(&gtf, exons).unwrap();
     let mut sam = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n");
     for cell in ["a", "b", "c"] {
         for umi in 0..150 {
@@ -387,15 +387,18 @@ fn evidence_over_budget_retries_whole_barcode_groups_and_resumes_at_the_next_gro
     let mut complete_groups = Vec::new();
     let mut complete_counts = HashMap::new();
     complete
-        .count_stream_with_budget(
+        .count_stream_with_threads_and_diagnostics_with_budget(
             &bam,
             false,
             100,
             0,
             1024 * 1024,
+            3,
             || 1024 * 1024,
             None,
-            |layers, keys, _| {
+            |mut parts, _, _| {
+                assert_eq!(parts.len(), 1);
+                let (layers, keys) = parts.remove(0);
                 assert_eq!(keys.len(), 1);
                 complete_groups.push(keys.clone());
                 for (layer, array) in layers {
@@ -422,15 +425,18 @@ fn evidence_over_budget_retries_whole_barcode_groups_and_resumes_at_the_next_gro
     let mut first = counter(&gtf, &bam, "Default");
     let mut observed = HashMap::new();
     let mut resume_offset = None;
-    let interruption = first.count_stream_with_budget(
+    let interruption = first.count_stream_with_threads_and_diagnostics_with_budget(
         &bam,
         false,
         100,
         0,
         1024 * 1024,
+        3,
         || 1024 * 1024,
         None,
-        |layers, keys, next| {
+        |mut parts, next, _| {
+            assert_eq!(parts.len(), 1);
+            let (layers, keys) = parts.remove(0);
             assert_eq!(keys.len(), 1);
             for (layer, array) in layers {
                 observed.insert((layer, keys[0].clone()), array.column(0).to_vec());
@@ -646,6 +652,8 @@ fn cli_checkpoint_resume_and_output_only_without_inputs() {
         "100",
         "--count-memory-mb",
         "1",
+        "--count-threads",
+        "3",
         "--telemetry-jsonl",
         telemetry.to_str().unwrap(),
     ];
