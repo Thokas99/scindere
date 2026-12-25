@@ -107,8 +107,7 @@ pub fn parse_memory(value: &str) -> anyhow::Result<usize> {
 ///
 /// Note: Python also loads tSNE projection (`_X`, `_Y`) and graph-based cluster
 /// labels (`Clusters`) into `additional_ca`. Those float column attributes are
-/// currently omitted from this port (hdf5-pure-rs only exposes a string API for
-/// attrs).
+/// currently omitted from this port.
 pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
     let sf = Path::new(&args.samplefolder);
 
@@ -199,7 +198,7 @@ pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
     }
 
     // Note: Python also loads tsne/clusters files into additional_ca (_X, _Y, Clusters).
-    // hdf5-pure-rust does not support float array attrs; those are omitted here.
+    // Those columns are omitted here.
 
     run10x_with_options(
         &[bamfile],

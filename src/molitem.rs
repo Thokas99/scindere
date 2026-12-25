@@ -36,18 +36,6 @@ impl Default for Molitem {
     }
 }
 
-/// Set union (`HashMap<usize, Vec<SegmentMatch>>`):
-/// keys = union of both key sets; values = concatenated vecs.
-pub fn dictionary_union(
-    mut d1: HashMap<usize, Vec<SegmentMatch>>,
-    d2: HashMap<usize, Vec<SegmentMatch>>,
-) -> HashMap<usize, Vec<SegmentMatch>> {
-    for (k, v) in d2 {
-        d1.entry(k).or_default().extend(v);
-    }
-    d1
-}
-
 /// Set intersection (`HashMap<usize, Vec<SegmentMatch>>`):
 /// keys = intersection of both key sets; values = concatenated vecs.
 pub fn dictionary_intersect(

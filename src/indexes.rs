@@ -6,77 +6,7 @@ use crate::feature::Feature; // used in ivls Vec<Feature> and mark_overlapping_i
 use crate::read::Read;
 use crate::segment_match::SegmentMatch;
 use crate::transcript_model::TranscriptModel;
-use std::collections::{HashMap, HashSet};
-
-pub struct TranscriptsIndex {
-    pub transcript_models: Vec<TranscriptModel>,
-    pub tidx: usize,
-    pub maxtidx: usize,
-}
-
-impl TranscriptsIndex {
-    /// Creates a TranscriptsIndex from a list of TranscriptModel objects.
-    /// Initializes `tidx = 0` and `maxtidx = len - 1`.
-    pub fn new(transcript_models: Vec<TranscriptModel>) -> Self {
-        let maxtidx = if transcript_models.is_empty() {
-            0
-        } else {
-            transcript_models.len() - 1
-        };
-        TranscriptsIndex {
-            transcript_models,
-            tidx: 0,
-            maxtidx,
-        }
-    }
-
-    /// Returns true while there are transcript models left to scan (tidx < maxtidx).
-    pub fn scan_not_terminated(&self) -> bool {
-        self.tidx < self.maxtidx
-    }
-
-    /// Returns a set of indices into self.transcript_models that overlap with the read.
-    pub fn find_overlapping_transcript_models(&mut self, read: &Read) -> HashSet<usize> {
-        let mut matched: HashSet<usize> = HashSet::new();
-        if self.transcript_models.is_empty() {
-            return matched;
-        }
-
-        // Advance tidx while current model ends upstream of read
-        while self.scan_not_terminated() && self.transcript_models[self.tidx].ends_upstream_of(read)
-        {
-            self.tidx += 1;
-        }
-
-        // Python carries `tmodel` across segments: only `i` is reset to `self.tidx` at the
-        // start of each segment's inner loop, but `tmodel` retains the position it reached
-        // at the end of the previous segment's inner loop.
-        //
-        // Concretely, `tmodel` is used for both the while-condition check and the
-        // intersects check; `i` is incremented and used to update `tmodel` at the end of
-        // each loop body.  After a segment's inner loop, `tmodel` stays at index `i`
-        // (the post-increment position), and the next segment's loop starts with `i`
-        // reset to `self.tidx` but `tmodel` still at the carried-over position.
-        //
-        // `tmodel_i` mirrors exactly where `tmodel` is pointing across segments.
-        let mut tmodel_i = self.tidx; // Python: tmodel = self.transcipt_models[self.tidx]
-        for segment in &read.segments {
-            let mut i = self.tidx; // Python: i = self.tidx (reset per segment)
-                                   // while condition uses tmodel (at tmodel_i), body checks tmodel then advances i
-                                   // and reassigns tmodel = self.transcipt_models[i]
-            while i < self.maxtidx && self.transcript_models[tmodel_i].starts_upstream_of(*segment)
-            {
-                if self.transcript_models[tmodel_i].intersects(*segment, MIN_FLANK) {
-                    matched.insert(tmodel_i);
-                }
-                i += 1;
-                tmodel_i = i; // Python: tmodel = self.transcipt_models[i]
-            }
-            // tmodel_i carries its value (wherever i reached) into the next segment's loop
-        }
-        matched
-    }
-}
+use std::collections::HashMap;
 
 pub struct FeatureIndex {
     pub ivls: Vec<Feature>,
@@ -316,7 +246,6 @@ mod tests {
     use super::*;
     use crate::feature::Feature;
     use crate::read::Read;
-    use crate::transcript_model::TranscriptModel;
 
     fn make_read(pos: i64, segments: Vec<(i64, i64)>, spliced: bool) -> Read {
         Read::new(
@@ -331,36 +260,6 @@ mod tests {
             None,
             spliced,
         )
-    }
-
-    fn make_tm(start: i64, end: i64) -> TranscriptModel {
-        let mut tm = TranscriptModel::new(
-            "TR1".to_string(),
-            "Gene1".to_string(),
-            "G1".to_string(),
-            "Gene1".to_string(),
-            "chr1+".to_string(),
-        );
-        // Add two exons separated by an intron
-        let exon1 = Feature::new(start, start + 100, b'e', 1, Some(0));
-        let exon2 = Feature::new(end - 100, end, b'e', 2, Some(0));
-        tm.append_exon(exon1);
-        tm.append_exon(exon2);
-        tm
-    }
-
-    #[test]
-    fn test_transcripts_index_basic() {
-        let tm = make_tm(1000, 2000);
-        let mut idx = TranscriptsIndex::new(vec![tm]);
-        assert_eq!(idx.maxtidx, 0);
-        assert!(!idx.scan_not_terminated()); // only 1 model, tidx==maxtidx
-
-        // Read entirely upstream — no overlap
-        let read = make_read(500, vec![(500, 600)], false);
-        let result = idx.find_overlapping_transcript_models(&read);
-        // The transcript model spans 1000-2000, read is 500-600, no overlap expected
-        assert!(result.is_empty());
     }
 
     #[test]

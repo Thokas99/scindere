@@ -281,13 +281,11 @@ pub fn id_generator(size: usize) -> String {
 /// 8. **Wait for samtools** — block until all sort processes finish.
 /// 9. **Count molecules** — second-pass scan of the cell-sorted BAMs to
 ///    accumulate per-cell, per-gene spliced/unspliced/ambiguous counts.
-/// 10. **Write loom** — call [`ExInCounter::dump_loom`] to produce the output
-///     `.loom` file.
+/// 10. **Write output** — stream the count checkpoint to the output file.
 ///
 /// # Differences from Python
 /// - `additional_ca` float column attributes (tSNE, clusters) are accepted but
-///   silently ignored — hdf5-pure-rs does not expose a float-array attribute
-///   API.
+///   silently ignored.
 /// - Memory and CPU availability are read directly from `/proc/meminfo` and
 ///   `/proc/cpuinfo` rather than via `subprocess` / `multiprocessing`.
 /// - The `test` / pickle-debug shortcut present in the Python code is omitted.
@@ -824,7 +822,7 @@ pub(crate) fn run_inner_with_options(
     )?;
     telemetry_phase(telemetry, "output", &mut phase_started)?;
 
-    let _ = additional_ca; // float col attrs not yet supported by hdf5-pure-rust string-only API
+    let _ = additional_ca; // float col attrs not yet written
 
     log::info!("Terminated successfully!");
     telemetry_best_effort(telemetry, Telemetry::complete);

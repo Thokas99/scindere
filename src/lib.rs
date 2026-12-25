@@ -6,7 +6,6 @@
 
 #![allow(unused_variables, unused_imports, unused_mut, non_snake_case)]
 
-pub mod analysis;
 #[cfg(feature = "bam")]
 #[allow(
     clippy::byte_char_slices,
@@ -50,38 +49,15 @@ mod technology_regression;
     clippy::unnecessary_map_or
 )]
 pub mod counter;
-#[allow(
-    clippy::assign_op_pattern,
-    clippy::needless_range_loop,
-    clippy::useless_conversion
-)]
-pub mod diffusion;
-pub mod estimation;
 #[allow(clippy::len_without_is_empty)]
 pub mod feature;
 pub mod gene_info;
 #[allow(clippy::unused_enumerate_index)]
 pub mod indexes;
 pub mod logic;
-#[allow(
-    clippy::lines_filter_map_ok,
-    clippy::manual_split_once,
-    clippy::needless_splitn,
-    clippy::unnecessary_unwrap,
-    clippy::useless_conversion
-)]
-pub mod metadata;
 pub mod molitem;
-#[allow(clippy::op_ref)]
-pub mod neighbors;
 #[allow(clippy::too_many_arguments)]
 pub mod read;
 pub mod segment_match;
-#[allow(clippy::manual_strip)]
-pub mod serialization;
-#[allow(clippy::needless_range_loop)]
-pub mod speedboosted;
 pub(crate) mod telemetry;
 pub mod transcript_model;
-#[allow(clippy::while_let_loop)]
-pub mod utils;

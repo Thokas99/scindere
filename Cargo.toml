@@ -32,25 +32,12 @@ name = "scindere"
 path = "src/lib.rs"
 
 [dependencies]
-# Sparse HDF5 helpers; the hdf5-metno dependency below links system HDF5.
-hdf5-pure-rust = "0.3"
 # BAM/SAM reading — pure Rust, no C library (replaces rust-htslib/htslib)
 noodles-bam = { version = "0.90.0", optional = true }
 noodles-sam = { version = "0.85.0", optional = true }
 noodles-bgzf = { version = "0.47.0", optional = true }
 # N-dimensional arrays
-ndarray = { version = "0.15", features = ["rayon"] }
-# Sparse matrices
-sprs = "0.11"
-# Statistical distributions
-statrs = "0.17"
-# Optimization (slope fitting)
-argmin = "0.10"
-argmin-math = { version = "0.4", features = ["ndarray_v0_15-nolinalg"] }
-# ML — PCA, KNN
-linfa = "0.7"
-linfa-reduction = "0.7"
-linfa-nn = "0.7"
+ndarray = "0.15"
 # Parallelism (replaces Cython OpenMP + numba)
 rayon = "1"
 # CLI
@@ -58,17 +45,14 @@ clap = { version = "4", features = ["derive"] }
 # Logging
 log = "0.4"
 env_logger = "0.11"
-# Compression (for serialization)
+# Compression (checkpoint batches, gzipped barcode lists)
 flate2 = "1"
 # Errors
-thiserror = "2"
 anyhow = "1"
 # Regex (for GTF parsing in counter.rs)
 regex = "1"
 # Random number generation (for placeholder UMI)
 rand = "0.8"
-# Compile-time hash maps (for GEM_codes, CIGAR)
-phf = { version = "0.11", features = ["macros"] }
 # Temp spill files for the pure-Rust BAM tag sort (only needed with `bam`)
 tempfile = { version = "3", optional = true }
 hdf5 = { package = "hdf5-metno", version = "0.15" }
