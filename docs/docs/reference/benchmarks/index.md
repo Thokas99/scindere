@@ -2,6 +2,19 @@
 title: Benchmarks
 ---
 
+## 0.3.1 on 15 million real 10x reads
+
+At default settings on a shared 4-core VM, a full run took 113 s, against 213 s in
+0.3.0, with identical count layers and the same 2.1 GB peak memory.
+
+| Stage | 0.3.0 | 0.3.1 |
+|---|---:|---:|
+| Counting | 126 s | 44 s |
+| BAM sort | 73 s | 58 s |
+| GTF loading | 8.9 s | 4.7 s |
+
+The [changelog](https://github.com/Thokas99/scindere/blob/main/CHANGELOG.md) says what changed. Everything below is
+older, small synthetic data.
 
 ## Compact molecule evidence: 200,000 synthetic reads
 
@@ -15,11 +28,8 @@ and transcript with two exons. Both versions returned one count.
 | Map-based baseline (`84ca23c`) | 0.121 s | 0.15 s | 97,612 KiB |
 | Compact evidence (`e8d3e4f`) | 0.112 s | 0.14 s | 97,684 KiB |
 
-The count timer covers `count_stream`; `/usr/bin/time` covers BAM setup and
-counting. The 9 ms difference is specific to this small fixture. The 72 KiB RSS
-difference is within run-to-run noise and shows no measurable memory change.
-No allocation counts were collected. This synthetic result does not establish
-production performance or whole-job memory use; the roadmap remains Partial.
+Count time covers `count_stream`; `/usr/bin/time` adds BAM setup. The 72 KiB
+memory difference is noise. No allocation counts were collected.
 
 ### Reproduce
 
@@ -36,18 +46,15 @@ the example into a checkout of `84ca23c` and build it there.
 
 ## Earlier synthetic storage records
 
-These preserved JSON records, from synthetic matrices with one nonzero per layer
-per cell, measure storage paths and child-process resource use; they do not model
-BAM parsing, representative sequencing data, or whole-job memory:
+Storage paths only, on synthetic matrices with one nonzero per layer per cell:
+no BAM parsing, no whole-job memory.
 
 - [Dense storage, 3,000 × 10,000](../../../benchmarks/results/dense-3000x10000.json)
 - [Checkpoint storage, 3,000 × 10,000](../../../benchmarks/results/checkpoint-3000x10000.json)
 - [Checkpoint storage, 187,000 × 30,000](../../../benchmarks/results/checkpoint-187000x30000.json)
 
-The stored reports include process wall time, peak RSS and sampled disk-use
-details. Sampling and cache limitations are recorded in each JSON file. These
-workloads differ from the 200,000-read counting case above and should not be
-compared directly.
+Each file records wall time, peak RSS, disk use and its sampling limits. Do not
+compare them with the 200,000-read case above.
 
 ## Diagnostics and provenance overhead: 200,000 synthetic reads
 
@@ -68,21 +75,12 @@ process, as in the reproduction command above.
 | Full CLI peak RSS, 3 runs | 106,468 KiB | 107,260 KiB | +792 KiB |
 | Ten output-only H5AD/Loom exports | 0.05 s | 0.07 s | +0.02 s total |
 
-The direct counter path includes fixed counters and observed classifier outcomes,
-but no durable checkpoint writes. The full CLI counting phase includes shard,
-manifest and diagnostics-ledger commits; its elapsed time is derived from the
-existing telemetry `records_per_second` at the final checkpoint commit. The
-3.7% change is below the 5% initial counting target, but the separate sidecar
-fsync cost was not isolated from the rest of checkpoint work. The ten-export
-measurement averaged about 5 ms per baseline export and 7 ms per diagnostics
-export; this one-cell workload is too small for a precise output-overhead
-estimate.
-
-For this single-batch, single-sample fixture, the diagnostics JSON was 5,539
-bytes and the checkpoint diagnostics ledger was 2,252 bytes. The peak-memory
-change was below 1 MiB. This workload exercises one very high-multiplicity UMI,
-not many-cell/many-sample aggregation, and is not representative production
-data. Performance and memory gates on representative BAMs remain open.
+Direct timings include the counters but no checkpoint writes. The full CLI
+counting phase includes shard, manifest and ledger commits, timed from the
+telemetry `records_per_second` at the last commit; its 3.7% is under the 5%
+target, and ledger fsync was not timed on its own. The diagnostics JSON was 5,539
+bytes and its ledger 2,252 bytes. One cell and one UMI are too small to measure
+export overhead or aggregation over many cells and samples.
 
 ## Memory-aware barcode counting: 100,000 synthetic reads
 
@@ -99,13 +97,9 @@ configuration. Every run reconciled to 100,000 matrix counts.
 | Parallel implementation, 1 worker | 0.163 s | 0.202 s | 103,748 KiB | 5,584 bytes |
 | Parallel implementation, 4 workers | 0.098 s | 0.152 s | 103,888 KiB | 5,584 bytes |
 
-The one-worker count phase was 1.8% slower than the pre-parallel binary. Four
-workers reduced the count phase by 38.7% and process wall time by 24.8%, with a
-416 KiB peak-RSS increase over baseline. The count-phase throughput changed
-from about 625,000 to 1,020,000 reads per second. Results are specific to this
-small, single-gene synthetic workload; they do not establish production
-performance or whole-job memory use. Representative BAM and constrained-memory
-validation remain open.
+One worker was 1.8% slower than the pre-parallel binary. Four cut the count
+phase by 38.7% and wall time by 24.8%, for 416 KiB more peak RSS than baseline:
+about 625,000 to 1,020,000 reads per second, on one synthetic gene.
 
 The raw five-run measurements are available in
 [`parallel-counting-100000.json`](../../../benchmarks/results/parallel-counting-100000.json).

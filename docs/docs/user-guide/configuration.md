@@ -36,7 +36,7 @@ Without `--sampleid` or `--output`, `run10x` uses the folder name and `runbd` us
 | `--cb-tag TAG` | `run`, `run10x`, `runbd` | Cell-barcode tag. `run` also accepts `--cell-tag` |
 | `--ub-tag TAG` | `run`, `run10x`, `runbd` | UMI tag. `run` also accepts `--umi-tag` |
 | `--sample-tag TAG` | `run`, `runbd` | Tag naming the sample in a multi-sample BAM |
-| `-m, --mask GTF` | counting commands | Intervals to mask, such as repeats. |
+| `-m, --mask GTF` | counting commands | Intervals to mask, such as repeats |
 | `--gtf GTF` | `runbd` | Annotation, instead of the positional argument |
 | `--cb-is-integer` | `run` | Read the cell barcode as an integer label |
 | `--putative-cell-tag TAG` | `run`, `runbd` | Count only reads with value `T`. `runbd` uses `CN`; pass `""` to disable |
@@ -49,7 +49,7 @@ Without `--sampleid` or `--output`, `run10x` uses the folder name and `runbd` us
 |---|---|---|
 | `-l, --logic NAME` | `run`, `run10x`, `runbd` | Classification rules, see below |
 | `-U, --without-umi` | `run` | Count reads instead of molecules |
-| `-u, --umi-extension MODE` | `run` | Extend the UMI with `no` (default), `chr`, `Gene` or `<N>bp`. |
+| `-u, --umi-extension MODE` | `run` | Extend the UMI with `no` (default), `chr`, `Gene` or `<N>bp` |
 | `-M, --multimap` | `run`, `run10x` | Keep multi-mapping reads. Not recommended |
 | `-c, --onefilepercell` | `run` | Treat each BAM as one cell |
 

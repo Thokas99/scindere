@@ -22,7 +22,8 @@ Error: Creating checkpoint .../sample.counts; choose a new path or use --resume-
 A checkpoint from an earlier run exists. Add `--resume-from` with that folder, or choose a new output name. For `run10x`:
 
 ```sh
-scindere run10x sample/ genes.gtf --resume-from sample/velocyto/sample.counts
+scindere run10x sample/ genes.gtf \
+  --resume-from sample/velocyto/sample.counts
 ```
 
 ## Reading GTF fails, or no exon records
@@ -49,4 +50,4 @@ A `cellsorted_` BAM without Scindere's sort record is in the way, for example on
 
 ## A count batch exceeds its budget
 
-Barcode groups stay together. If several groups do not fit together, lower `--cell-batch-size`. If one group alone does not fit, raise `--memory` or request a larger Slurm or container allocation. Committed batches are kept, so add `--resume-from`.
+If the molecule evidence of a batch does not fit, Scindere retries its barcodes one at a time. If the run still stops, lower `--cell-batch-size` or raise `--memory` (or the Slurm or container allocation). Committed batches are kept, so add `--resume-from`.

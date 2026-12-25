@@ -1,85 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="400" height="624" viewBox="0 0 400 624" role="img" aria-labelledby="title desc">
-  <title id="title">Scindere quantification workflow</title>
-  <desc id="desc">BAM, genome-matched GTF and barcode inputs are processed and classified with velocyto-derived logic. Molecules are counted in bounded barcode batches using dense scratch arrays, with sparse checkpoints, then streamed to H5AD output containing spliced, unspliced and ambiguous count layers.</desc>
-  <style>
-    text { font-family: Inter, ui-sans-serif, system-ui, sans-serif; fill: #253746; }
-    .node { fill: #f5f8fa; stroke: #788a97; stroke-width: 2; }
-    .title { font-size: 19px; font-weight: 700; }
-    .detail { font-size: 16px; fill: #526477; }
-    .step { fill: #126d68; }
-    .step-text { fill: #fff; font-size: 14px; font-weight: 700; }
-    .flow { fill: none; stroke: #126d68; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
-    .arrowhead { fill: none; stroke: #126d68; stroke-width: 2; }
-    .layer-a { fill: #e5f2f0; }
-    .layer-b { fill: #eee9f5; }
-    .layer-c { fill: #edf0f4; }
-    .layer-a-text { fill: #165d58; }
-    .layer-b-text { fill: #5c467d; }
-    .layer-c-text { fill: #405467; }
-    .symbol-a { fill: #126d68; }
-    .symbol-b { fill: #7655a6; }
-    .symbol-c { fill: #617386; }
-    @media (prefers-color-scheme: dark) {
-      text { fill: #e5edf3; }
-      .node { fill: #1a2430; stroke: #617386; }
-      .detail { fill: #b5c2ce; }
-      .step { fill: #79d5ca; }
-      .step-text { fill: #142c31; }
-      .flow { stroke: #79d5ca; }
-      .arrowhead { stroke: #79d5ca; }
-      .layer-a { fill: #193b39; }
-      .layer-b { fill: #302640; }
-      .layer-c { fill: #2b3743; }
-      .layer-a-text { fill: #b4eee7; }
-      .layer-b-text { fill: #e0cff7; }
-      .layer-c-text { fill: #d0dae3; }
-      .symbol-a { fill: #79d5ca; }
-      .symbol-b { fill: #c2a9e2; }
-      .symbol-c { fill: #b5c2ce; }
-    }
-  </style>
-  <defs>
-    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
-      <path class="arrowhead" d="M1 1l7 4-7 4"/>
-    </marker>
-  </defs>
-
-  <g>
-    <rect class="node" x="8" y="8" width="384" height="96" rx="12"/>
-    <circle class="step" cx="38" cy="36" r="14"/><text class="step-text" x="38" y="41" text-anchor="middle">1</text>
-    <text class="title" x="64" y="43">Inputs</text>
-    <text class="detail" x="64" y="69">BAM alignments, genome-matched</text>
-    <text class="detail" x="64" y="90">GTF and cell barcodes</text>
-    <path class="flow" d="M200 107v20" marker-end="url(#arrow)"/>
-    <rect class="node" x="8" y="132" width="384" height="96" rx="12"/>
-    <circle class="step" cx="38" cy="160" r="14"/><text class="step-text" x="38" y="165" text-anchor="middle">2</text>
-    <text class="title" x="64" y="167">Alignment processing</text>
-    <text class="detail" x="64" y="193">Group alignments by barcode</text>
-    <text class="detail" x="64" y="214">and collect molecule evidence</text>
-    <path class="flow" d="M200 231v20" marker-end="url(#arrow)"/>
-    <rect class="node" x="8" y="256" width="384" height="96" rx="12"/>
-    <circle class="step" cx="38" cy="284" r="14"/><text class="step-text" x="38" y="289" text-anchor="middle">3</text>
-    <text class="title" x="64" y="291">Molecule classification</text>
-    <text class="detail" x="64" y="317">Velocyto-derived logic assigns</text>
-    <text class="detail" x="64" y="338">splicing states</text>
-    <path class="flow" d="M200 355v20" marker-end="url(#arrow)"/>
-    <rect class="node" x="8" y="380" width="384" height="96" rx="12"/>
-    <circle class="step" cx="38" cy="408" r="14"/><text class="step-text" x="38" y="413" text-anchor="middle">4</text>
-    <text class="title" x="64" y="415">Bounded counting</text>
-    <text class="detail" x="64" y="441">Barcode batches use bounded</text>
-    <text class="detail" x="64" y="462">dense scratch; sparse checkpoints</text>
-    <path class="flow" d="M200 479v20" marker-end="url(#arrow)"/>
-    <rect class="node" x="8" y="504" width="384" height="112" rx="12"/>
-    <circle class="step" cx="38" cy="532" r="14"/><text class="step-text" x="38" y="537" text-anchor="middle">5</text>
-    <text class="title" x="64" y="539">H5AD count layers</text>
-    <rect class="layer-a" x="24" y="558" width="112" height="40" rx="8"/>
-    <circle class="symbol-a" cx="38" cy="578" r="5"/>
-    <text class="detail layer-a-text" x="50" y="584">Spliced</text>
-    <rect class="layer-b" x="144" y="558" width="112" height="40" rx="8"/>
-    <path class="symbol-b" d="M158 569l7 9-7 9-7-9z"/>
-    <text class="detail layer-b-text" x="170" y="584">Unspliced</text>
-    <rect class="layer-c" x="264" y="558" width="112" height="40" rx="8"/>
-    <rect class="symbol-c" x="272" y="572" width="11" height="11" rx="1"/>
-    <text class="detail layer-c-text" x="290" y="584">Ambiguous</text>
-  </g>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="552" viewBox="0 0 400 552" role="img" aria-labelledby="t d"><title id="t">Where scindere counts each molecule</title><desc id="d">One gene with two transcripts from the GTF: A has three exons, B skips the middle one. Nine molecules of one cell from the BAM lie under it. Four lie only in exons shared by A and B and are counted as spliced. Three lie in introns of both transcripts and are counted as unspliced. Two lie in the middle exon, which is an exon in A and an intron in B, and are counted as ambiguous. The three counts go into the spliced, unspliced and ambiguous layers of one H5AD file for Scanpy and scVelo. The rules are the defaults, simplified.</desc><style>
+:root{--ground:#fff;--rule:#c9d3dc;--ink:#1f2d3a;--muted:#4a5b6c;--col:#eef2f6;--gene:#5d6f80;--raw:#93a1ae;--spliced:#0b7a73;--unspliced:#7655a6;--ambiguous:#44576a;
+--face:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+@media (prefers-color-scheme:dark){:root{--ground:#0f1720;--rule:#33414f;--ink:#eef3f7;--muted:#b7c4d0;--col:#1a2531;--gene:#a9b7c4;--raw:#6d7c8b;--spliced:#6fd3c8;--unspliced:#c2a9e2;--ambiguous:#cdd7e0}}
+text{font-family:var(--face);font-size:13px;fill:var(--muted)}
+.ground{fill:var(--ground);stroke:var(--rule)}.rule{fill:none;stroke:var(--rule)}
+.ink{fill:var(--ink)}.title{font-size:20px;font-weight:600}.name{font-size:15px;font-weight:600}
+.num{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
+.col{fill:var(--col)}.gene{fill:var(--gene)}.gline{stroke:var(--gene);stroke-width:2}.raw{fill:var(--raw)}
+.s{fill:var(--spliced)}.u{fill:var(--unspliced)}.a{fill:var(--ground);stroke:var(--ambiguous);stroke-width:2}</style><rect class="ground" x=".5" y=".5" width="399" height="551" rx="12"/><text x="20" y="40" class="ink title">Where each molecule is counted</text><text x="20" y="64">A molecule is every read with the same cell</text><text x="20" y="81">barcode and UMI. Its reads decide the layer.</text><rect class="col" x="40" y="124" width="72" height="364"/><rect class="col" x="156" y="124" width="60" height="364"/><rect class="col" x="292" y="124" width="84" height="364"/><text x="20" y="114">Gene models, from the GTF</text><text x="254.0" y="114" text-anchor="middle">intron</text><text x="334.0" y="114" text-anchor="middle">exon</text><path class="gline" d="M40 138H376"/><rect class="gene" x="40" y="132" width="72" height="12" rx="2"/><rect class="gene" x="156" y="132" width="60" height="12" rx="2"/><rect class="gene" x="292" y="132" width="84" height="12" rx="2"/><text x="20" y="143" class="ink name">A</text><path class="gline" d="M40 162H376"/><rect class="gene" x="40" y="156" width="72" height="12" rx="2"/><rect class="gene" x="292" y="156" width="84" height="12" rx="2"/><text x="20" y="167" class="ink name">B</text><text x="20" y="200">One cell’s molecules, from the BAM</text><rect class="raw" x="46" y="212" width="52" height="8" rx="4.0"/><rect class="raw" x="58" y="224" width="50" height="8" rx="4.0"/><rect class="raw" x="298" y="212" width="52" height="8" rx="4.0"/><rect class="raw" x="320" y="224" width="52" height="8" rx="4.0"/><rect class="raw" x="118" y="212" width="34" height="8" rx="4.0"/><rect class="raw" x="222" y="212" width="48" height="8" rx="4.0"/><rect class="raw" x="240" y="224" width="48" height="8" rx="4.0"/><rect class="raw" x="160" y="212" width="44" height="8" rx="4.0"/><rect class="raw" x="170" y="224" width="42" height="8" rx="4.0"/><text x="20" y="264">Counted in three layers of sample.h5ad</text><rect class="rule" x="16.5" y="276.5" width="367" height="63" rx="6"/><circle class="s" cx="32" cy="295" r="6"/><text x="46" y="300" class="ink name">spliced</text><text x="150" y="300">exons only, in A and B</text><text x="372" y="300" class="ink num" text-anchor="end">4</text><rect class="s" x="46" y="312" width="52" height="8" rx="4.0"/><rect class="s" x="58" y="324" width="50" height="8" rx="4.0"/><rect class="s" x="298" y="312" width="52" height="8" rx="4.0"/><rect class="s" x="320" y="324" width="52" height="8" rx="4.0"/><rect class="rule" x="16.5" y="348.5" width="367" height="63" rx="6"/><path class="u" d="M32 360l7 7-7 7-7-7z"/><text x="46" y="372" class="ink name">unspliced</text><text x="150" y="372">in an intron of A and B</text><text x="372" y="372" class="ink num" text-anchor="end">3</text><rect class="u" x="118" y="384" width="34" height="8" rx="4.0"/><rect class="u" x="222" y="384" width="48" height="8" rx="4.0"/><rect class="u" x="240" y="396" width="48" height="8" rx="4.0"/><rect class="rule" x="16.5" y="420.5" width="367" height="63" rx="6"/><rect class="a" x="27" y="434" width="10" height="10" rx="1.5"/><text x="46" y="444" class="ink name">ambiguous</text><text x="150" y="444">exon in A, intron in B</text><text x="372" y="444" class="ink num" text-anchor="end">2</text><rect class="a" x="161" y="457" width="42" height="6" rx="3.0"/><rect class="a" x="171" y="469" width="40" height="6" rx="3.0"/><text x="20" y="512">Numbers are this gene’s counts in that cell.</text><text x="20" y="529">Default rules, simplified. For Scanpy and scVelo.</text></svg>

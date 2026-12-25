@@ -1,29 +1,22 @@
 ---
-title: Citation & Credits
+title: Citation and credits
 ---
-
 
 ## Scientific method
 
-Scindere quantifies molecules for RNA velocity analysis; it does not infer
-velocity or introduce a new molecule-classification method. Its spliced,
-unspliced and ambiguous states follow velocyto, described by La Manno et al. in
+Scindere's spliced, unspliced and ambiguous states follow velocyto: La Manno et al.,
 [“RNA velocity of single cells”](https://doi.org/10.1038/s41586-018-0414-6),
-*Nature* 560, 494–498 (2018).
+*Nature* 560, 494–498 (2018). Cite that paper for the method, and the software
+references in [`CITATION.cff`](https://github.com/Thokas99/scindere/blob/main/CITATION.cff).
+Scindere adds no new classifier.
 
 ## Software lineage
 
 Scindere derives from [velocyto-rs](https://github.com/zqfang/velocyto-rs),
-Zhuoqing Fang's Rust implementation. Its upstream README credits Johan
-Henriksson for original translation contributions. The intervening
-`velocyto-rs-lite` project carried forward Rust workflows and engineering now
-present in Scindere, including barcode and UMI handling, BAM workflows, H5AD
-output, bounded sequential counting, sparse checkpoints, resume, streamed
-output and resource telemetry. These are software engineering contributions;
-the molecule-classification methodology remains inherited from velocyto.
-
-Please cite La Manno et al. for the scientific method and use the software
-references in [`CITATION.cff`](https://github.com/Thokas99/scindere/blob/main/CITATION.cff).
+Zhuoqing Fang's Rust implementation, whose README credits Johan Henriksson for
+original translation work. The `velocyto-rs-lite` project in between carried forward
+barcode and UMI handling, BAM workflows, H5AD output, bounded counting, sparse
+checkpoints, resume, streamed output and resource telemetry.
 
 ## Licensing and notices
 

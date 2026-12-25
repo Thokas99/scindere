@@ -16,7 +16,7 @@ single-nucleus BAM alignments with a genome-matched GTF. It supports RNA velocit
 analysis but does not infer velocity; molecule classification follows velocyto.
 
 <p align="center">
-  <img src="https://thokas99.github.io/scindere/assets/quantification-workflow.svg" alt="BAM, GTF and barcode inputs are grouped by barcode, classified, counted in bounded batches with sparse checkpoints, then written as H5AD count layers." width="400">
+  <img src="https://thokas99.github.io/scindere/assets/quantification-workflow.svg" alt="A gene with two models, A and B, and one cell's molecules: 4 in exons of both are counted as spliced, 3 in an intron of both as unspliced, and 2 that are exonic in A but intronic in B as ambiguous." width="400">
 </p>
 
 ## Install
@@ -55,7 +55,7 @@ Each run writes an H5AD file with `spliced`, `unspliced` and `ambiguous` layers,
 - [Supported workflows](https://thokas99.github.io/scindere/docs/getting-started/supported-workflows/): 10x, BD Rhapsody, Smart-seq2, Slurm
 - [Command reference](https://thokas99.github.io/scindere/docs/user-guide/configuration/): flags, defaults, coming from velocyto
 - [Output and recovery](https://thokas99.github.io/scindere/docs/user-guide/output/)
-- [Benchmarks](https://thokas99.github.io/scindere/docs/reference/benchmarks/): synthetic workloads only; they do not establish production performance
+- [Benchmarks](https://thokas99.github.io/scindere/docs/reference/benchmarks/): 0.3.1 timings on real 10x reads, plus older synthetic workloads
 
 ## Citation, credits and license
 
@@ -63,6 +63,6 @@ Scindere carries forward Rust implementation and engineering work from
 [velocyto-rs](https://github.com/zqfang/velocyto-rs) and `velocyto-rs-lite`.
 The molecule-classification method follows velocyto and La Manno et al.,
 [“RNA velocity of single cells”](https://doi.org/10.1038/s41586-018-0414-6);
-Scindere does not introduce a new classifier. See [Citation & Credits](https://thokas99.github.io/scindere/docs/about/citation/)
+Scindere does not introduce a new classifier. See [Citation and credits](https://thokas99.github.io/scindere/docs/about/citation/)
 and [CITATION.cff](CITATION.cff). Scindere is BSD 2-Clause licensed; preserve
 upstream notices when redistributing.

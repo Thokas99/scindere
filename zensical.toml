@@ -18,7 +18,7 @@ nav = [
 logo = "assets/scindere-mark.svg"
 favicon = "assets/scindere-mark.svg"
 font = false
-features = ["navigation.tabs", "navigation.top", "content.code.copy", "search.highlight"]
+features = ["navigation.tabs", "navigation.top", "navigation.footer", "content.code.copy", "search.highlight"]
 
 # Dark is listed first, so it is the fallback; a light OS gets the light scheme.
 [[project.theme.palette]]

@@ -1,13 +1,8 @@
 ---
-title: Scientific diagnostics and provenance
+title: Diagnostics
 ---
 
-
-Each completed run writes `<sample>.diagnostics.json` beside its H5AD
-output. The report is derived from the completed checkpoint and can be
-regenerated with `write-output`; it does not need the original BAM, GTF or
-barcode file. Scientific diagnostics are separate from the operational JSONL
-telemetry stream.
+Each completed run writes `<sample>.diagnostics.json` beside its H5AD file. `write-output` rebuilds it from the checkpoint, without the BAM, GTF or barcode file. It is not the JSONL telemetry stream.
 
 ## Read the report
 
@@ -21,7 +16,7 @@ telemetry stream.
 
 ## Accounting units
 
-The report keeps record, alignment, molecule and matrix units separate.
+Records, alignments, molecules and matrix counts are separate units.
 
 | Counter | Unit and definition |
 |---|---|
@@ -40,8 +35,7 @@ alignment records that joined an existing candidate key:
 `mapped_alignments - candidate_molecules`. It describes UMI-level evidence
 collapsing; it is not a count of PCR duplicates inferred from sequence data.
 
-For every built-in workflow the classifier assigns an accepted molecule to
-exactly one layer and increments that layer once. Thus:
+Built-in classifiers add each accepted molecule to exactly one layer, so:
 
 ```text
 candidate_molecules = classified_molecules
@@ -51,12 +45,7 @@ eligible_molecules = sum(accepted_by_layer)
 candidate_molecules = eligible_molecules + cell_identity_missing
 ```
 
-The last identity keeps a missing output-cell identity from being described as
-eligible. Low-count output filtering occurs after classification. The report
-reconciles accepted molecules with checkpoint layers by adding back
-`filtered_cell_layer_counts` for each layer. Without a barcode whitelist, the
-output filter keeps a cell only if its `spliced` plus `unspliced` sum is greater
-than `--min-molecules` (default 80).
+Low-count cells are filtered after classification. To reconcile accepted molecules with checkpoint layers, add back `filtered_cell_layer_counts`. The filter applies only without a barcode whitelist: a cell stays if `spliced` plus `unspliced` exceeds `--min-molecules` (default 80).
 
 Input and annotation accounting reconcile separately:
 
@@ -65,15 +54,11 @@ input_records = filtered_records + usable_alignments
 usable_alignments = mapped_alignments + alignment_rejections
 ```
 
-The second identity uses the mutually exclusive terminal alignment reason
-counts. In `Discordant10X`, a repeat-masked strand can be rescued by the
-opposite strand; such a read is counted as mapped if that path finds a feature.
+Each rejected alignment has one reason. In `Discordant10X`, a repeat-masked read can be rescued on the opposite strand, and counts as mapped if it finds a feature there.
 
 ## Reason identifiers
 
-Reason identifiers are stable lowercase JSON keys. Input reasons count BAM
-records and use first-failure precedence in the order below; a record is never
-counted under two input reasons.
+Reasons are stable JSON keys. A BAM record counts under one input reason: the first that fails, in the order below.
 
 | Identifier | Definition and applicability |
 |---|---|
@@ -90,10 +75,7 @@ counted under two input reasons.
 | `empty_alignment_segments` | CIGAR parsing produces no aligned segments. |
 | `alignment_span_exceeded` | The parsed read span exceeds the existing 3,000,000-base limit. |
 
-The current reader stringifies supported auxiliary values as it already does
-for counting. For example, an integer barcode or UMI tag is not newly rejected
-by diagnostics; it follows the existing barcode/UMI handling and whitelist
-behavior.
+Integer barcode and UMI tags are read as text, not rejected.
 
 Alignment rejections count usable alignment records that do not produce an
 annotation mapping:
@@ -104,9 +86,7 @@ annotation mapping:
 | `annotation_index_missing` | No feature index exists for the chromosome/strand path used by the workflow. |
 | `no_feature_overlap` | An applicable feature index exists but the read overlaps no feature. |
 
-Classification rejections count candidate molecules. The first three apply to
-all built-in classifiers; the rule-specific entries apply only to the modes
-listed.
+Classification rejections count candidate molecules.
 
 | Identifier | Definition | Mode |
 |---|---|---|
@@ -120,25 +100,13 @@ listed.
 | `unsupported_evidence_combination` | The built-in workflow has no acceptance rule for the remaining evidence combination. | All built-in modes |
 | `cell_identity_missing` | A candidate key is not present in its active batch's cell index. | All built-in modes; an internal consistency failure path |
 
-`Default` is reported as the selected CLI mode; it continues to use the existing
-`Permissive10X` implementation. `Permissive10X`, `Discordant10X` and
-`SmartSeq2` accept intron evidence according to their existing rules and do not
-use the intron-exclusion reasons above. `SmartSeq2` can also accept the
-workflow-specific `spanning` layer. No diagnostic reason changes a classifier
-decision.
+`Default` is reported by that name and runs `Permissive10X`. `Permissive10X`, `Discordant10X` and `SmartSeq2` never report the intron reasons above.
 
 ## Sample totals and completeness
 
-When a sample tag is configured, counters are attributed to its existing
-sample label. In a single-sample run, counters are attributed to the run's
-sample ID. Records rejected before a sample can be identified go to
-`unattributed`. No barcodes, sequences, input paths or per-molecule records are
-written to the report.
+Counters go to the sample tag's label, or to the run's sample ID without a tag. Records rejected before a sample is known go to `unattributed`. The report holds no barcodes, sequences, input paths or molecules.
 
-Aggregation retains fixed counters, not a molecule or read log. Sample labels
-are bounded to 256 distinct labels and 256 UTF-8 bytes per label. Additional
-sample totals are moved to `unattributed`; `sample_attribution` becomes false
-and the report status is `partial`.
+It tracks up to 256 sample labels of 256 bytes each. Beyond that, totals move to `unattributed`, `sample_attribution` turns false and `status` is `partial`.
 
 `status` has three values:
 

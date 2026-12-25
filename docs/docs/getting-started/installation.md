@@ -2,7 +2,7 @@
 title: Installation
 ---
 
-Install Scindere from its Git repository. It is not published on crates.io.
+Scindere installs from its Git repository; it is not on crates.io.
 
 ## Requirements
 
@@ -14,21 +14,21 @@ HDF5, HTSlib and samtools are not needed.
 ## Install from Git
 
 ```sh
-cargo install --locked --git https://github.com/Thokas99/scindere --branch main
+cargo install --locked \
+  --branch main \
+  --git https://github.com/Thokas99/scindere
 scindere --version
 ```
 
-From a local checkout:
+Or from a local checkout:
 
 ```sh
 cargo install --locked --path .
 ```
 
-The executable is named `scindere`.
-
 ## Apptainer
 
-Build an image from the [definition file](https://github.com/Thokas99/scindere/blob/main/apptainer/scindere.def). Run this from the root of a checkout:
+From the root of a checkout, build an image from the [definition file](https://github.com/Thokas99/scindere/blob/main/apptainer/scindere.def):
 
 ```sh
 apptainer build scindere.sif apptainer/scindere.def

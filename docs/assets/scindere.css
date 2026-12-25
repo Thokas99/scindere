@@ -54,3 +54,17 @@
     padding-top: 0;
   }
 }
+
+/* Home: text, with the portrait workflow diagram beside it on wide screens. */
+@media screen and (min-width: 60em) {
+  .md-typeset .home {
+    display: grid;
+    grid-template-columns: minmax(0, 33rem) minmax(0, 18rem);
+    justify-content: space-between;
+    gap: 3rem;
+  }
+
+  .md-typeset .home > div > :first-child {
+    margin-top: 0;
+  }
+}

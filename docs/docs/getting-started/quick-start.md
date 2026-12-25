@@ -2,7 +2,7 @@
 title: Quick start
 ---
 
-This page takes one BAM from inspection to a loaded AnnData object. [Install Scindere](installation.md) first.
+Take one BAM from inspection to an AnnData object. [Install Scindere](installation.md) first.
 
 You need:
 
@@ -11,7 +11,8 @@ You need:
 - optionally, a barcode whitelist: one barcode per line, plain text or `.gz`
 
 ```sh
-gunzip -k genes.gtf.gz   # only if your GTF is compressed
+# only if your GTF is compressed
+gunzip -k genes.gtf.gz
 ```
 
 ## 1. Inspect the BAM
@@ -103,14 +104,19 @@ Then follow the [scVelo documentation](https://scvelo.readthedocs.io/) for veloc
 Resume an interrupted run with the same command plus `--resume-from`:
 
 ```sh
-scindere run sample.bam genes.gtf --bcfile barcodes.tsv --cb-tag CB --ub-tag UB \
-  --sampleid sample --outputfolder results --resume-from results/sample.counts
+scindere run sample.bam genes.gtf \
+  --bcfile barcodes.tsv \
+  --cb-tag CB --ub-tag UB \
+  --sampleid sample \
+  --outputfolder results \
+  --resume-from results/sample.counts
 ```
 
 Export a completed checkpoint again, without the BAM, GTF or whitelist:
 
 ```sh
-scindere write-output results/sample.counts --outputfolder results
+scindere write-output results/sample.counts \
+  --outputfolder results
 ```
 
 Resume and compatibility rules are in [output and recovery](../user-guide/output.md#checkpoint-format-and-compatibility). All flags are in the [command reference](../user-guide/configuration.md).

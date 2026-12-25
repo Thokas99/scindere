@@ -1,5 +1,5 @@
 ---
-title: Output and checkpoint recovery
+title: Output and checkpoints
 ---
 
 ## Files a run writes

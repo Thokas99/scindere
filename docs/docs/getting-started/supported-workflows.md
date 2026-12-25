@@ -48,7 +48,8 @@ Scindere reads:
 It counts the cells in that barcode list, using the `CB` and `UB` tags. Output goes to `sample/velocyto/sample.h5ad`, named after the folder. Choose another path with `--output`:
 
 ```sh
-scindere run10x sample/ genes.gtf --output results/sample.h5ad
+scindere run10x sample/ genes.gtf \
+  --output results/sample.h5ad
 ```
 
 `run10x` stops if the output file already exists. Resume an interrupted run with `--resume-from`. See [interrupted runs](../user-guide/troubleshooting.md#creating-checkpoint-choose-a-new-path).
@@ -59,7 +60,11 @@ Pass the pipeline folder or the `[sample]_Bioproduct.bam` file (`Combined_` pref
 
 ```sh
 scindere runbd bd/ --gtf genes.gtf
-scindere runbd sample_Bioproduct.bam --gtf genes.gtf --threads 16 --memory 32G --output sample.h5ad
+
+scindere runbd sample_Bioproduct.bam \
+  --gtf genes.gtf \
+  --threads 16 --memory 32G \
+  --output sample.h5ad
 ```
 
 The GTF can be positional or given with `--gtf`. `runbd` applies these conventions:
@@ -77,7 +82,9 @@ Add `--sample-tag ST` only for a multiplexed BAM. Single-sample Bioproduct BAMs 
 One position-sorted BAM per cell, each with a different file name. `-c` treats each file as one cell, `-U` counts reads instead of UMIs.
 
 ```sh
-scindere run -c -U -l SmartSeq2 cells/*.bam genes.gtf --outputfolder results --sampleid plate
+scindere run -c -U -l SmartSeq2 \
+  cells/*.bam genes.gtf \
+  --outputfolder results --sampleid plate
 ```
 
 Cell IDs are `plate:<BAM file name>`. The output has an extra `spanning` layer. Cells with 80 or fewer spliced plus unspliced counts are dropped, unless you set `--min-molecules`.
