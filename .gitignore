@@ -12,19 +12,34 @@
 *.orig
 *.DS_Store
 
-# Local agent context
+# Local agent context and planning notes
 .claude/
 CLAUDE.md
+PRODUCT.md
 WATCHDOG.yml
+.superpowers/
+/.internal/planning/
 
-# Local tooling databases and logs
+# Local tooling databases, caches and logs
 /.codegraph/
+/.gitnexus/
+/.cache/
+__pycache__/
+*.py[cod]
+.venv*/
+/site/
 *.log
 
-# Runtime output and recoverable work state
+# Scindere output and recoverable work state
+velocyto/
+*.h5ad
+*.loom
 *.jsonl
 *.partial
 *.counts/
+cellsorted_*
+*.sort.json
+*.sort.lock
 *.bam.sort-work/
 
 # Local binaries, benchmark packages and generated repository snapshots
@@ -33,6 +48,11 @@ WATCHDOG.yml
 
 # Local Apptainer images
 *.sif
+
+# Reference annotations
+*.gtf
+*.gtf.gz
+*.mtx.gz
 
 # Bioinformatics data (large inputs and aligned outputs — never commit)
 *.bam
@@ -54,9 +74,3 @@ flamegraph.svg
 lcov.info
 tarpaulin-report.html
 cobertura.xml
-
-# C compilation artifacts (speedboosted_c_harness)
-*.o
-*.a
-*.so
-*.dylib

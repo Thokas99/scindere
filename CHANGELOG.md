@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## Scindere 0.3.0 - H5AD only, faster, fewer silent errors
+
+Faster BAM sort and counting: on 15 million real 10x reads a full run fell from 251-282 s to 132-141 s and peak memory from 2.9 to 2.1 GB, with identical count layers (shared 4-core VM, `--count-memory-mb 4096`).
+
 Removed:
 
 - Loom output, `--output-format` and `-t`/`--dtype`; output is H5AD only.
@@ -10,7 +14,7 @@ Removed:
 - The library's velocity, neighbor and analysis modules.
 - libhdf5 as a build and runtime requirement; only the tests use it.
 
-Count changes (compare with earlier results before mixing them; do not resume a checkpoint from an earlier build):
+Count changes (compare with earlier results before mixing them; a partial 0.2.0 checkpoint cannot be resumed):
 
 - GTF and mask chromosome names are normalised like BAM names, so mitochondrial and scaffold genes on `chr`-style references now count; `var` shows `MT` and the scaffold accession. Names without `chr` are no longer split at `_`.
 - Intron validation no longer depends on BAM order with `-c`.
