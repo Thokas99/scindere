@@ -5,7 +5,7 @@
 <p align="center"><strong>Resource-aware RNA splicing quantification for single-cell transcriptomics.</strong></p>
 <p align="center">
   <a href="https://github.com/Thokas99/scindere/actions/workflows/rust.yml"><img src="https://github.com/Thokas99/scindere/actions/workflows/rust.yml/badge.svg?branch=main" alt="Scindere Rust CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Thokas99/scindere" alt="BSD 2-Clause license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Thokas99/scindere" alt="MIT license"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust&logoColor=white" alt="Rust 1.89 or newer"></a>
   <img src="https://img.shields.io/badge/version-0.3.1-42566c" alt="Version 0.3.1">
   <img src="https://img.shields.io/badge/status-in%20development-7655a6" alt="In development">
@@ -66,5 +66,5 @@ Scindere carries forward Rust implementation and engineering work from
 The molecule-classification method follows velocyto and La Manno et al.,
 [“RNA velocity of single cells”](https://doi.org/10.1038/s41586-018-0414-6);
 Scindere does not introduce a new classifier. See [Citation and credits](https://thokas99.github.io/scindere/docs/about/citation/)
-and [CITATION.cff](CITATION.cff). Scindere is BSD 2-Clause licensed; preserve
-upstream notices when redistributing.
+and [CITATION.cff](CITATION.cff). Scindere is MIT licensed. The parts derived from velocyto-rs
+stay BSD 2-Clause: keep [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) when redistributing.

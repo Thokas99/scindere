@@ -4,7 +4,7 @@ type: software
 title: Scindere
 version: 0.3.1
 date-released: 2026-12-25
-license: BSD-2-Clause
+license: MIT
 repository-code: https://github.com/Thokas99/scindere
 authors:
   - family-names: Sirchi

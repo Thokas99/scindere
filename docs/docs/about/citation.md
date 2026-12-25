@@ -20,7 +20,7 @@ checkpoints, resume, streamed output and resource telemetry.
 
 ## Licensing and notices
 
-Scindere is distributed under the [BSD 2-Clause License](https://github.com/Thokas99/scindere/blob/main/LICENSE).
-Preserve required upstream notices when redistributing derived source or
-binaries. See the [velocyto.py license](https://github.com/velocyto-team/velocyto.py/blob/master/LICENSE)
-and [velocyto-rs license](https://github.com/zqfang/velocyto-rs/blob/main/LICENSE).
+Scindere is distributed under the [MIT License](https://github.com/Thokas99/scindere/blob/main/LICENSE).
+The parts derived from velocyto-rs and velocyto.py stay under the BSD 2-Clause License, reproduced in
+[`THIRD_PARTY_NOTICES.md`](https://github.com/Thokas99/scindere/blob/main/THIRD_PARTY_NOTICES.md).
+Keep both files when you redistribute source or binaries.

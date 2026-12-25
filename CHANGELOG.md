@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Licence: Scindere is now MIT. The parts derived from velocyto-rs and velocyto.py stay BSD 2-Clause, see `THIRD_PARTY_NOTICES.md`.
+
 ## Scindere 0.3.1 - faster at default settings
 
 On 15 million real 10x reads at default settings, a full run fell from 213 s to 113 s with identical count layers and the same 2.1 GB peak memory (shared 4-core VM).
