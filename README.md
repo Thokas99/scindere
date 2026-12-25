@@ -16,6 +16,8 @@ single-nucleus BAM alignments with a genome-matched GTF. It supports RNA velocit
 analysis but does not infer velocity; molecule classification follows velocyto.
 
 <p align="center">
+  <img src="https://thokas99.github.io/scindere/assets/run-workflow.svg" alt="How a run works: reads from the BAM, with genes from the GTF, are sorted by cell, counted in batches that are each saved so a stopped run can resume, and written to sample.h5ad with spliced, unspliced and ambiguous layers." width="400">
+  <br>
   <img src="https://thokas99.github.io/scindere/assets/quantification-workflow.svg" alt="A gene with two models, A and B, and one cell's molecules: 4 in exons of both are counted as spliced, 3 in an intron of both as unspliced, and 2 that are exonic in A but intronic in B as ambiguous." width="400">
 </p>
 

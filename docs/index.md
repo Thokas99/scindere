@@ -44,6 +44,8 @@ Each finished batch is saved to a checkpoint. An interrupted run can resume, and
 </div>
 <div markdown>
 
+![How a run works: reads from the BAM, with genes from the GTF, are sorted by cell, counted in batches that are each saved so a stopped run can resume, and written to sample.h5ad with spliced, unspliced and ambiguous layers.](assets/run-workflow.svg)
+
 ![A gene with two models, A and B, and one cell's molecules: 4 in exons of both are counted as spliced, 3 in an intron of both as unspliced, and 2 that are exonic in A but intronic in B as ambiguous.](assets/quantification-workflow.svg)
 
 </div>
