@@ -31,13 +31,13 @@ cell-barcode tag: CB (360 reads)
 umi tag: UB (360 reads)
 integer cell labels: false
 putative cells: 0/0 reads with CN=T
-sample-tagged reads: 0 (use --sample-tag for single-sample BAMs)
+sample-tagged reads: 0 (use --sample-tag only for multi-sample BAMs)
 barcoded reads: 360
 ```
 
 - `technology` is a guess. `10x_genomics` means barcoded reads without BD's `CN=T`.
 - For BD Rhapsody (`bd_rhapsody`), use [`runbd`](supported-workflows.md#bd-rhapsody-wta).
-- Use `--sample-tag` only when `sample-tagged reads` is above 0 and the BAM holds several samples. The hint printed on that line says the opposite and is wrong.
+- Use `--sample-tag` only when `sample-tagged reads` is above 0 and the BAM holds several samples.
 
 ## 2. Count
 

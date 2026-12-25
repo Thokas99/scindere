@@ -477,6 +477,37 @@ fn counted_molecules_are_not_reported_as_trashed() {
 
 #[cfg(feature = "bam")]
 #[test]
+fn a_truncated_or_corrupt_bam_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    write_inputs(dir.path(), "a.bam");
+    let good = std::fs::read(dir.path().join("a.bam")).unwrap();
+    let eof = &good[good.len() - 28..];
+    let mut data = &good[..];
+    while let Some(rest) = data.strip_suffix(eof) {
+        data = rest; // noodles' single-threaded writer can append the block twice
+    }
+    let args = [
+        "run",
+        "-c",
+        "-U",
+        "a.bam",
+        "genes.gtf",
+        "-e",
+        "s",
+        "-o",
+        "out",
+    ];
+    // Cut between two blocks: every record left still reads.
+    std::fs::write(dir.path().join("a.bam"), data).unwrap();
+    assert!(fails(dir.path(), &args).contains("no end-of-file block"));
+    // A block the file thread cannot read, in front of an intact EOF block.
+    std::fs::write(dir.path().join("a.bam"), [data, &[0xff; 40], eof].concat()).unwrap();
+    assert!(fails(dir.path(), &args).contains("BAM read error"));
+    assert!(!dir.path().join("out/s.h5ad").exists());
+}
+
+#[cfg(feature = "bam")]
+#[test]
 fn a_misspelled_logic_is_a_usage_error_not_a_panic() {
     let dir = tempfile::tempdir().unwrap();
     for command in ["run", "run10x", "runbd"] {

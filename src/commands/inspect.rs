@@ -94,7 +94,7 @@ pub fn inspect(args: InspectArgs) -> anyhow::Result<()> {
         report.conventions.putative_true, report.conventions.putative_cell
     );
     println!(
-        "sample-tagged reads: {} (use --sample-tag for single-sample BAMs)",
+        "sample-tagged reads: {} (use --sample-tag only for multi-sample BAMs)",
         report.conventions.sample_tagged
     );
     println!("barcoded reads: {}", report.conventions.barcoded);

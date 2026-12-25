@@ -18,6 +18,8 @@ Count changes (compare with earlier results before mixing them; do not resume a 
 
 Other fixes:
 
+- A truncated BAM (no BGZF end-of-file block) or a damaged BGZF block stops the run.
+- Barcode lists compressed with `bgzip` are read whole, not only their first block.
 - A GTF or mask that cannot be read, and a GTF without exon records, stop the run instead of giving an empty matrix.
 - `runbd` finds the MEX whitelist beside a bare BAM name and reads deflated archives; an archive it cannot use is an error.
 - `run10x` and `runbd` gain the checkpoint, resume, batch and telemetry options of `run`.

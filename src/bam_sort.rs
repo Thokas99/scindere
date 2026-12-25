@@ -17,7 +17,7 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::num::NonZero;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -76,6 +76,23 @@ impl SortProgress {
             stage_elapsed_seconds: 0.0,
         }
     }
+}
+
+/// A BAM cut at a block boundary reads as a clean end, so require the BGZF EOF block.
+pub(crate) fn ensure_bgzf_eof(path: &Path) -> anyhow::Result<()> {
+    const EOF_BLOCK: [u8; 28] =
+        *b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0BC\x02\0\x1b\0\x03\0\0\0\0\0\0\0\0\0";
+    let mut file = File::open(path).with_context(|| format!("opening BAM {}", path.display()))?;
+    let mut tail = [0; 28];
+    let complete = file.seek(SeekFrom::End(-28)).is_ok()
+        && file.read_exact(&mut tail).is_ok()
+        && tail == EOF_BLOCK;
+    anyhow::ensure!(
+        complete,
+        "BAM {} has no end-of-file block: it is truncated or not a BAM",
+        path.display()
+    );
+    Ok(())
 }
 
 /// Sort key for one record. Variant order is load-bearing: `derive(Ord)` orders

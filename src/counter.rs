@@ -1169,7 +1169,10 @@ impl ExInCounter {
 
         loop {
             match reader.read_record(&mut rec) {
-                Ok(0) => break,
+                Ok(0) => {
+                    check_bam_eof(&mut reader, bamfile)?;
+                    break;
+                }
                 Ok(_) => {}
                 Err(e) => return Err(anyhow::anyhow!("BAM read error: {e}")),
             }
@@ -1630,6 +1633,7 @@ impl ExInCounter {
                     next_record_offset = u64::from(reader.get_ref().virtual_position());
                     match reader.read_record(&mut rec) {
                         Ok(0) => {
+                            check_bam_eof(&mut reader, bamfile)?;
                             exhausted = true;
                             break;
                         }
@@ -2891,6 +2895,20 @@ fn open_bam_threaded(
     ))
 }
 
+/// The threaded reader ends quietly when its file thread fails (truncated or
+/// corrupt block, disk error); the error only comes out of `finish()`.
+#[cfg(feature = "bam")]
+fn check_bam_eof(
+    reader: &mut bam::io::Reader<noodles_bgzf::io::MultithreadedReader<std::fs::File>>,
+    path: &str,
+) -> anyhow::Result<()> {
+    reader
+        .get_mut()
+        .finish()
+        .with_context(|| format!("BAM read error in {path}"))?;
+    Ok(())
+}
+
 /// Chromosome name shared by BAM, GTF and mask lookups: `chr` is dropped, `chrM`
 /// becomes `MT` and a UCSC scaffold keeps its accession.
 ///
@@ -2906,7 +2924,12 @@ pub fn normalize_chrom(chrom: &str) -> String {
     // Only `chr` names are split: GRCh38_chr1/GRCm39_chr1 or scaffold_1 would
     // merge distinct contigs. BD antibody/SampleTag contigs are pipe-delimited.
     if rest.contains('_') && !rest.contains('|') {
-        rest.split('_').nth(1).unwrap_or(rest).to_string()
+        // mm9/hg18 `chr1_random` has no accession; keep it whole so contigs stay apart.
+        rest.split('_')
+            .nth(1)
+            .filter(|&part| part != "random")
+            .unwrap_or(rest)
+            .to_string()
     } else {
         rest.to_string()
     }
@@ -3098,6 +3121,8 @@ mod tests {
             "GRCh38_chr1",
             "GRCm39_chr1",
             "NC_000001.11",
+            "chr1_random",
+            "chr2_random",
             "scaffold_1",
         ];
         let gtf: String = names

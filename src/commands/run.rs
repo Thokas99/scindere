@@ -2,16 +2,13 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use anyhow::{bail, Context};
 use clap::Args;
 use rand::Rng;
 
-use crate::constants::BAM_COMPRESSION;
 use crate::counter::ExInCounter;
 use crate::logic::logic_from_name;
 use crate::resource_budget::ResourceBudget;
@@ -143,7 +140,8 @@ pub struct RunArgs {
     /// and a `SampleID` column attribute is added. Omit for single-sample BAMs.
     #[arg(long)]
     pub sample_tag: Option<String>,
-    /// Output file path (e.g. `sample.h5ad`); its extension selects the format
+    /// Output file ending in `.h5ad`; sets the folder and sample name, overriding
+    /// `--sampleid` and `--outputfolder`
     #[arg(long)]
     pub output: Option<String>,
     /// Parallel barcode-counting workers (alias of `--count-threads`)
@@ -335,6 +333,9 @@ pub(crate) fn run_inner_with_options(
             .map(|c| c.manifest.metadata.sample.as_str())
     });
     let multi = bamfile.len() > 1;
+    for bam in bamfile {
+        crate::bam_sort::ensure_bgzf_eof(Path::new(bam))?;
+    }
 
     if onefilepercell && multi && bcfile.is_some() {
         bail!("Inputs incompatibility. --bcfile/-b used together with --onefilepercell/-c.");
@@ -386,7 +387,7 @@ pub(crate) fn run_inner_with_options(
     let (valid_bcset, gem_grp) = if let Some(bc_path) = bcfile {
         let content = if bc_path.ends_with(".gz") {
             let f = fs::File::open(bc_path).with_context(|| format!("Opening {bc_path}"))?;
-            let mut gz = flate2::read::GzDecoder::new(f);
+            let mut gz = flate2::read::MultiGzDecoder::new(f);
             let mut s = String::new();
             std::io::Read::read_to_string(&mut gz, &mut s)?;
             s

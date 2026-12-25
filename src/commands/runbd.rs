@@ -44,7 +44,8 @@ pub struct RunBdArgs {
     /// BAM folder; without it, every observed cell label is counted
     #[arg(short = 'b', long)]
     pub bcfile: Option<String>,
-    /// Output file path (e.g. `sample.h5ad`); its extension selects the format
+    /// Output file ending in `.h5ad`; sets the folder and sample name, overriding
+    /// `--sampleid`
     #[arg(short = 'o', long)]
     pub output: Option<String>,
     /// Sample name used as the output stem (default: the BAM or folder name)
@@ -348,7 +349,7 @@ fn extract_barcodes_member(zip_path: &Path) -> Option<String> {
     // BD names the member `barcodes.tsv` but gzip-compresses its contents.
     if barcodes.starts_with(&[0x1f, 0x8b]) {
         let mut out = String::new();
-        flate2::read::GzDecoder::new(std::io::Cursor::new(barcodes))
+        flate2::read::MultiGzDecoder::new(std::io::Cursor::new(barcodes))
             .read_to_string(&mut out)
             .ok()?;
         return (!out.is_empty()).then_some(out);
