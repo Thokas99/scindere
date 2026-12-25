@@ -75,7 +75,7 @@ impl Default for CountingOptions {
 ///
 /// Accepts one or more BAM files and a genome annotation GTF. All other
 /// options give fine-grained control over barcodes, logic, samtools
-/// parallelism, and output format.
+/// and parallelism.
 #[derive(Args)]
 pub struct RunArgs {
     #[command(flatten)]
@@ -97,7 +97,7 @@ pub struct RunArgs {
     /// Output folder (created if absent; defaults to `<bam-dir>/velocyto`)
     #[arg(short = 'o', long)]
     pub outputfolder: Option<String>,
-    /// Sample name used as the output loom filename stem
+    /// Sample name used as the output filename stem
     #[arg(short = 'e', long)]
     pub sampleid: Option<String>,
     /// CSV metadata table; rows = samples, cols = entries
@@ -128,12 +128,6 @@ pub struct RunArgs {
     /// MiB per sort chunk for the built-in Rust barcode sort
     #[arg(long, default_value_t = 2048)]
     pub samtools_memory: usize,
-    /// dtype for loom layer arrays: "uint32" (default, lossless) or "uint16" (smaller, saturates at 65535)
-    #[arg(short = 't', long, default_value = "uint32")]
-    pub dtype: String,
-    /// Output file format: "h5ad" (default, AnnData), "loom", or "both"
-    #[arg(long, default_value = "h5ad")]
-    pub output_format: String,
     /// Debug dump: save a molecular mapping report every N cells (0 = disabled)
     #[arg(short = 'd', long, default_value = "0")]
     pub dump: String,
@@ -171,8 +165,7 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
         .as_deref()
         .map(Telemetry::open)
         .transpose()?;
-    // `--output sample.h5ad` selects both the format and the output folder.
-    let mut output_format = args.output_format.clone();
+    // `--output sample.h5ad` names the file and its folder.
     let (outputfolder, sampleid) = match args.output.as_deref() {
         Some(o) if o != "-" => {
             let path = std::path::Path::new(o);
@@ -186,9 +179,10 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                output_format = ext.to_string();
-            }
+            anyhow::ensure!(
+                path.extension().is_none_or(|e| e == "h5ad"),
+                "--output must end in .h5ad: {o}"
+            );
             (Some(folder), Some(stem))
         }
         _ => (args.outputfolder.clone(), args.sampleid.clone()),
@@ -216,12 +210,10 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
         args.samtools_threads,
         args.samtools_memory,
         &args.dump,
-        &args.dtype,
         &[],
         args.cb_tag.as_deref(),
         args.ub_tag.as_deref(),
         args.sample_tag.as_deref(),
-        &output_format,
         args.technology.cb_is_integer,
         args.technology.putative_cell_tag.as_deref(),
         &counting,
@@ -305,12 +297,10 @@ pub fn run_inner(
     samtools_threads: usize,
     samtools_memory: usize,
     dump: &str,
-    loom_numeric_dtype: &str,
     additional_ca: &[(&str, Vec<f32>)],
     cb_tag: Option<&str>,
     ub_tag: Option<&str>,
     sample_tag: Option<&str>,
-    output_format: &str,
     cb_is_integer: bool,
     putative_cell_tag: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -330,12 +320,10 @@ pub fn run_inner(
         samtools_threads,
         samtools_memory,
         dump,
-        loom_numeric_dtype,
         additional_ca,
         cb_tag,
         ub_tag,
         sample_tag,
-        output_format,
         cb_is_integer,
         putative_cell_tag,
         &CountingOptions::default(),
@@ -360,12 +348,10 @@ pub(crate) fn run_inner_with_options(
     samtools_threads: usize,
     samtools_memory: usize,
     dump: &str,
-    loom_numeric_dtype: &str,
     additional_ca: &[(&str, Vec<f32>)],
     cb_tag: Option<&str>,
     ub_tag: Option<&str>,
     sample_tag: Option<&str>,
-    output_format: &str,
     cb_is_integer: bool,
     putative_cell_tag: Option<&str>,
     counting: &CountingOptions,
@@ -373,9 +359,6 @@ pub(crate) fn run_inner_with_options(
 ) -> anyhow::Result<()> {
     let mut phase_started = Instant::now();
     // ── Resolve inputs ────────────────────────────────────────────────────────
-    validate_loom_dtype(loom_numeric_dtype)?;
-    validate_output_format(output_format)?;
-
     anyhow::ensure!(!bamfile.is_empty(), "at least one BAM is required");
     anyhow::ensure!(
         counting.cell_batch_size > 0 && counting.count_memory_mb > 0 && counting.count_threads > 0,
@@ -500,7 +483,6 @@ pub(crate) fn run_inner_with_options(
         onefilepercell,
         dump,
         outputfolder.clone(),
-        loom_numeric_dtype.to_string(),
     )?;
 
     // ── Shared memory / thread limits ─────────────────────────────────────────
@@ -817,7 +799,6 @@ pub(crate) fn run_inner_with_options(
         &checkpoint,
         Path::new(&outputfolder),
         &sampleid,
-        output_format,
         || resource_budget.current_safe_capacity_bytes(),
     )?;
     telemetry_phase(telemetry, "output", &mut phase_started)?;
@@ -848,12 +829,10 @@ pub fn run_inner(
     _samtools_threads: usize,
     _samtools_memory: usize,
     _dump: &str,
-    _loom_numeric_dtype: &str,
     _additional_ca: &[(&str, Vec<f32>)],
     cb_tag: Option<&str>,
     ub_tag: Option<&str>,
     sample_tag: Option<&str>,
-    output_format: &str,
     _cb_is_integer: bool,
     _putative_cell_tag: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -876,12 +855,10 @@ pub(crate) fn run_inner_with_options(
     samtools_threads: usize,
     samtools_memory: usize,
     dump: &str,
-    loom_numeric_dtype: &str,
     additional_ca: &[(&str, Vec<f32>)],
     cb_tag: Option<&str>,
     ub_tag: Option<&str>,
     sample_tag: Option<&str>,
-    output_format: &str,
     _cb_is_integer: bool,
     _putative_cell_tag: Option<&str>,
     counting: &CountingOptions,
@@ -930,36 +907,6 @@ fn num_cpus() -> usize {
         .filter_map(|name| std::env::var(name).ok()?.parse::<usize>().ok())
         .fold(affinity, usize::min)
         .max(1)
-}
-
-/// Validate the `--dtype` value for loom layer datasets.
-///
-/// Only `"uint32"` (default, lossless) and `"uint16"` (narrower, saturates at
-/// 65535) are supported. Any other value — including typos like `"unit32"` —
-/// is rejected rather than silently coerced.
-#[cfg(feature = "bam")]
-fn validate_loom_dtype(dtype: &str) -> anyhow::Result<()> {
-    if matches!(dtype, "uint16" | "uint32") {
-        Ok(())
-    } else {
-        bail!("Invalid --dtype '{dtype}'. Supported values: \"uint32\" (default) or \"uint16\".")
-    }
-}
-
-/// Validate the `--output-format` value.
-///
-/// Only `"h5ad"` (default, AnnData), `"loom"`, and `"both"` are supported. Any
-/// other value is rejected rather than silently coerced.
-#[cfg(feature = "bam")]
-fn validate_output_format(format: &str) -> anyhow::Result<()> {
-    if matches!(format, "h5ad" | "loom" | "both") {
-        Ok(())
-    } else {
-        bail!(
-            "Invalid --output-format '{format}'. Supported values: \"h5ad\" (default), \
-             \"loom\", or \"both\"."
-        )
-    }
 }
 
 #[cfg(test)]
@@ -1227,32 +1174,6 @@ mod tests {
     #[test]
     fn peek_runs_when_no_tags_provided() {
         assert!(!should_skip_peek(None, None));
-    }
-
-    // ── loom dtype validation ─────────────────────────────────────────────────
-
-    #[test]
-    #[cfg(feature = "bam")]
-    fn validate_loom_dtype_accepts_uint32() {
-        assert!(validate_loom_dtype("uint32").is_ok());
-    }
-
-    #[test]
-    #[cfg(feature = "bam")]
-    fn validate_loom_dtype_accepts_uint16() {
-        assert!(validate_loom_dtype("uint16").is_ok());
-    }
-
-    #[test]
-    #[cfg(feature = "bam")]
-    fn validate_loom_dtype_rejects_unknown() {
-        // Typos and unsupported widths must be rejected, not silently coerced.
-        for bad in ["uint8", "unit32", "float32", "u32", ""] {
-            assert!(
-                validate_loom_dtype(bad).is_err(),
-                "expected '{bad}' to be rejected"
-            );
-        }
     }
 
     // ── sample-tag demultiplexing: composite cell-key → CellID / SampleID ──────

@@ -36,7 +36,6 @@ use rayon::prelude::*;
 pub struct ExInCounter {
     pub sampleid: String,
     pub outputfolder: String,
-    pub loom_numeric_dtype: String,
     pub filter_mode: bool,
     pub valid_bcset: HashSet<String>,
     /// chromstrand → trid → TranscriptModel
@@ -246,7 +245,6 @@ impl ExInCounter {
         onefilepercell: bool,
         dump_option: &str,
         outputfolder: String,
-        loom_numeric_dtype: String,
     ) -> anyhow::Result<Self> {
         let (filter_mode, valid_bcset) = match valid_bcset {
             Some(s) => (true, s),
@@ -278,7 +276,6 @@ impl ExInCounter {
         Ok(ExInCounter {
             sampleid,
             outputfolder,
-            loom_numeric_dtype,
             filter_mode,
             valid_bcset,
             annotations_by_chrm_strand: HashMap::new(),
@@ -3003,7 +3000,6 @@ mod tests {
             false,
             "0",
             "/tmp".to_string(),
-            "uint16".to_string(),
         )
         .unwrap()
     }

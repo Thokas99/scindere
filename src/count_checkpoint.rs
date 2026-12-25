@@ -98,7 +98,8 @@ impl Metadata {
         Ok(Self {
             sample: counter.sampleid.clone(),
             gem,
-            dtype: counter.loom_numeric_dtype.clone(),
+            // Unused since Loom output was removed; kept so the format is unchanged.
+            dtype: "uint32".into(),
             sample_prefix: counter.sample_prefix,
             layers,
             genes: genes
@@ -386,6 +387,8 @@ impl Checkpoint {
     ) -> Result<Self> {
         let lock = Self::lock(root)?;
         let mut out = Self::open(root)?;
+        // `--dtype uint16` only narrowed Loom; such checkpoints still resume.
+        out.manifest.metadata.dtype.clone_from(&metadata.dtype);
         ensure!(
             &out.manifest.metadata == metadata,
             "checkpoint inputs, genes or settings differ; refusing resume"
@@ -884,6 +887,16 @@ mod tests {
             serde_json::from_reader(File::open(root.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(manifest["version"], VERSION);
         assert!(manifest.get("metadata").is_none());
+    }
+
+    #[test]
+    fn resumes_a_checkpoint_written_with_the_retired_uint16_dtype() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("counts");
+        let mut old = Metadata::test_metadata();
+        old.dtype = "uint16".into();
+        drop(Checkpoint::create(&root, old).unwrap());
+        Checkpoint::resume(&root, &Metadata::test_metadata()).unwrap();
     }
 
     #[test]

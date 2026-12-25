@@ -31,7 +31,7 @@ pub struct RunDropestArgs {
     /// Output folder (created if absent)
     #[arg(short = 'o', long)]
     pub outputfolder: Option<String>,
-    /// Sample name used as the output loom filename stem
+    /// Sample name used as the output filename stem
     #[arg(short = 'e', long)]
     pub sampleid: Option<String>,
     /// GTF file containing genomic intervals to mask (e.g. repeats)
@@ -43,12 +43,6 @@ pub struct RunDropestArgs {
     /// MB of memory per thread for samtools sort
     #[arg(long, default_value_t = 2048)]
     pub samtools_memory: usize,
-    /// dtype for loom layer arrays: "uint32" (default, lossless) or "uint16" (smaller, saturates at 65535)
-    #[arg(short = 't', long, default_value = "uint32")]
-    pub dtype: String,
-    /// Output file format: "h5ad" (default, AnnData), "loom", or "both"
-    #[arg(long, default_value = "h5ad")]
-    pub output_format: String,
     /// Debug dump: save a molecular mapping report every N cells (0 = disabled)
     #[arg(short = 'd', long, default_value = "0")]
     pub dump: String,
@@ -114,12 +108,10 @@ pub fn run_dropest(args: RunDropestArgs) -> anyhow::Result<()> {
         args.samtools_threads,
         args.samtools_memory,
         &args.dump,
-        &args.dtype,
         &[],
         None,
         None,
         None,
-        &args.output_format,
         false,
         None,
     )

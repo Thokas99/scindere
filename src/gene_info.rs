@@ -1,7 +1,7 @@
 //! Translated from velocyto/gene_info.py
 
 /// Stores basic info on a gene, parsed from the GTF file.
-/// Used to build row attributes (Gene, Accession, Chromosome, Strand) in the loom output.
+/// Used to build row attributes (Gene, Accession, Chromosome, Strand) in the H5AD output.
 pub struct GeneInfo {
     pub genename: String,
     pub geneid: String,

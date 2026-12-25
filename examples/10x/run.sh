@@ -6,4 +6,4 @@ if [[ $# -ne 2 ]]; then
   exit 64
 fi
 
-scindere run10x "$1" "$2" --output-format h5ad
+scindere run10x "$1" "$2"

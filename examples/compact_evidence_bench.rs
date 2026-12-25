@@ -81,7 +81,6 @@ fn count(bam: &str, gtf: &str, reads: usize) -> Result<()> {
         false,
         "0",
         std::env::temp_dir().to_string_lossy().into_owned(),
-        "uint32".into(),
     )?;
     counter.umibarcode_str = "MA".into();
     counter.read_transcriptmodels(gtf)?;

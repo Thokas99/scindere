@@ -17,23 +17,21 @@ fn encoding(location: &Location, kind: &str, version: &str) -> Result<()> {
     string_attr(location, "encoding-type", kind)?;
     string_attr(location, "encoding-version", version)
 }
-fn strings(group: &Group, name: &str, values: &[String], encoded: bool) -> Result<()> {
+fn strings(group: &Group, name: &str, values: &[String]) -> Result<()> {
     let data: Vec<_> = values
         .iter()
         .map(|s| VarLenUnicode::from_str(s))
         .collect::<std::result::Result<_, _>>()?;
-    let ds = string_dataset(group, name, data.len(), encoded)?;
+    let ds = string_dataset(group, name, data.len())?;
     ds.write_raw(&data)?;
     Ok(())
 }
-fn string_dataset(group: &Group, name: &str, len: usize, encoded: bool) -> Result<Dataset> {
+fn string_dataset(group: &Group, name: &str, len: usize) -> Result<Dataset> {
     let ds = group
         .new_dataset::<VarLenUnicode>()
         .shape(len)
         .create(name)?;
-    if encoded {
-        encoding(&ds, "string-array", "0.2.0")?;
-    }
+    encoding(&ds, "string-array", "0.2.0")?;
     Ok(ds)
 }
 fn write_strings(dataset: &Dataset, values: &[String], offset: usize) -> Result<()> {
@@ -73,35 +71,25 @@ fn metadata(
     checkpoint: &Checkpoint,
     cells: usize,
     has_samples: bool,
-    anndata: bool,
     diagnostics: &DiagnosticsReport,
 ) -> Result<(Dataset, Option<Dataset>)> {
     let genes = &checkpoint.manifest.metadata.genes;
-    let obs = file.create_group(if anndata { "obs" } else { "col_attrs" })?;
-    if anndata {
-        dataframe(
-            &obs,
-            "_index",
-            if has_samples { &["SampleID"] } else { &[] },
-        )?;
-    }
-    let ids = string_dataset(
+    let obs = file.create_group("obs")?;
+    dataframe(
         &obs,
-        if anndata { "_index" } else { "CellID" },
-        cells,
-        anndata,
+        "_index",
+        if has_samples { &["SampleID"] } else { &[] },
     )?;
+    let ids = string_dataset(&obs, "_index", cells)?;
     let samples = has_samples
-        .then(|| string_dataset(&obs, "SampleID", cells, anndata))
+        .then(|| string_dataset(&obs, "SampleID", cells))
         .transpose()?;
-    let var = file.create_group(if anndata { "var" } else { "row_attrs" })?;
-    if anndata {
-        dataframe(
-            &var,
-            "Accession",
-            &["Gene", "Chromosome", "Strand", "Start", "End"],
-        )?;
-    }
+    let var = file.create_group("var")?;
+    dataframe(
+        &var,
+        "Accession",
+        &["Gene", "Chromosome", "Strand", "Start", "End"],
+    )?;
     for (name, values) in [
         (
             "Accession",
@@ -114,7 +102,7 @@ fn metadata(
         ),
         ("Strand", genes.iter().map(|g| g.strand.clone()).collect()),
     ] {
-        strings(&var, name, &values, anndata)?;
+        strings(&var, name, &values)?;
     }
     for (name, values) in [
         ("Start", genes.iter().map(|g| g.start).collect::<Vec<_>>()),
@@ -122,27 +110,13 @@ fn metadata(
     ] {
         let ds = vector::<i64>(&var, name, values.len())?;
         ds.write_raw(&values)?;
-        if anndata {
-            encoding(&ds, "array", "0.2.0")?;
-        }
+        encoding(&ds, "array", "0.2.0")?;
     }
-    for name in if anndata {
-        &["uns", "obsm", "varm", "obsp", "varp"][..]
-    } else {
-        &["row_graphs", "col_graphs"][..]
-    } {
+    for name in ["uns", "obsm", "varm", "obsp", "varp"] {
         let group = file.create_group(name)?;
-        if anndata {
-            encoding(&group, "dict", "0.1.0")?;
-        }
+        encoding(&group, "dict", "0.1.0")?;
     }
-    if !anndata {
-        let attrs = file.create_group("attrs")?;
-        strings(&attrs, "LOOM_SPEC_VERSION", &["3.0.0".into()], false)?;
-        loom_provenance(&attrs, diagnostics)?;
-    } else {
-        h5ad_provenance(&file.group("uns")?, diagnostics)?;
-    }
+    h5ad_provenance(&file.group("uns")?, diagnostics)?;
     Ok((ids, samples))
 }
 
@@ -156,10 +130,10 @@ fn h5ad_provenance(uns: &Group, diagnostics: &DiagnosticsReport) -> Result<()> {
         ("diagnostics_status", "status"),
     ] {
         let text = value[field].as_str().unwrap_or("").to_owned();
-        strings(&group, name, &[text], true)?;
+        strings(&group, name, &[text])?;
     }
     let settings = serde_json::to_string(&value["classification_settings"])?;
-    strings(&group, "classification_settings_json", &[settings], true)?;
+    strings(&group, "classification_settings_json", &[settings])?;
     for (name, field) in [
         ("diagnostics_schema_version", "schema_version"),
         ("checkpoint_format_version", "checkpoint_format_version"),
@@ -172,39 +146,6 @@ fn h5ad_provenance(uns: &Group, diagnostics: &DiagnosticsReport) -> Result<()> {
     Ok(())
 }
 
-fn loom_provenance(attrs: &Group, diagnostics: &DiagnosticsReport) -> Result<()> {
-    let value = &diagnostics.value;
-    for (name, field) in [
-        ("scindere_version", "scindere_version"),
-        ("scindere_classification_mode", "classification_mode"),
-        ("scindere_diagnostics_status", "status"),
-    ] {
-        strings(
-            attrs,
-            name,
-            &[value[field].as_str().unwrap_or("").to_owned()],
-            false,
-        )?;
-    }
-    strings(
-        attrs,
-        "scindere_classification_settings_json",
-        &[serde_json::to_string(&value["classification_settings"])?],
-        false,
-    )?;
-    for (name, field) in [
-        ("scindere_diagnostics_schema_version", "schema_version"),
-        (
-            "scindere_checkpoint_format_version",
-            "checkpoint_format_version",
-        ),
-    ] {
-        let number = value[field].as_u64().unwrap_or(0);
-        let dataset = vector::<u32>(attrs, name, 1)?;
-        dataset.write_raw(&[u32::try_from(number)?])?;
-    }
-    Ok(())
-}
 fn total_row(batch: &SparseBatch, cell: usize) -> Result<BTreeMap<u32, u64>> {
     let mut row = BTreeMap::<u32, u64>::new();
     for layer in &batch.layers {
@@ -351,17 +292,6 @@ fn h5ad_tile_end(batch: &SparseBatch, start: usize, available: usize) -> Result<
         end += 1;
     }
     Ok(end)
-}
-
-fn loom_tile_shape(genes: usize, cells: usize, available: usize) -> Result<(usize, usize)> {
-    if genes == 0 || cells == 0 {
-        return Ok((0, 0));
-    }
-    let max_elements = available / 12;
-    check_output_usage(1, max_elements, "loom_matrix_tile")?;
-    let gene_tile = genes.min(256).min(max_elements).max(1);
-    let cell_tile = cells.min((max_elements / gene_tile).max(1));
-    Ok((gene_tile, cell_tile))
 }
 
 struct CsrTarget {
@@ -517,7 +447,7 @@ pub(crate) fn write_h5ad_with_report_with_budget(
     atomic_output(path, |partial| {
         let file = hdf5::File::create_excl(partial)?;
         encoding(&file, "anndata", "0.1.0")?;
-        let (ids, samples) = metadata(&file, checkpoint, cells, has_samples, true, diagnostics)?;
+        let (ids, samples) = metadata(&file, checkpoint, cells, has_samples, diagnostics)?;
         let mut x =
             CsrTarget::create::<f32>(&file.create_group("X")?, cells, meta.genes.len(), x_nnz)?;
         let group = file.create_group("layers")?;
@@ -578,153 +508,6 @@ pub(crate) fn write_h5ad_with_report_with_budget(
         Ok(())
     })
 }
-pub fn write_loom(checkpoint: &Checkpoint, path: &Path) -> Result<()> {
-    let diagnostics = crate::diagnostics::build_report(checkpoint)?;
-    write_loom_with_report_with_budget(checkpoint, path, &diagnostics, || usize::MAX)
-}
-
-#[cfg(test)]
-fn write_loom_with_budget(
-    checkpoint: &Checkpoint,
-    path: &Path,
-    mut budget_bytes: impl FnMut() -> usize,
-) -> Result<()> {
-    let diagnostics = crate::diagnostics::build_report(checkpoint)?;
-    write_loom_with_report_with_budget(checkpoint, path, &diagnostics, &mut budget_bytes)
-}
-
-pub(crate) fn write_loom_with_report_with_budget(
-    checkpoint: &Checkpoint,
-    path: &Path,
-    diagnostics: &DiagnosticsReport,
-    mut budget_bytes: impl FnMut() -> usize,
-) -> Result<()> {
-    ensure!(
-        checkpoint.manifest.complete(),
-        "counting is incomplete; resume counting before export"
-    );
-    ensure_unique_cell_ids(checkpoint)?;
-    let cells = checkpoint.manifest.rows()?;
-    let meta = &checkpoint.manifest.metadata;
-    let genes = meta.genes.len();
-    let mut has_samples = false;
-    for i in 0..checkpoint.manifest.batches.len() {
-        let limit = output_limit(&mut budget_bytes)?;
-        let batch = checkpoint.read_batch_with_limit(i, limit)?;
-        check_output_usage(
-            batch.estimated_memory_bytes(),
-            limit,
-            "checkpoint_sparse_batch",
-        )?;
-        for key in &batch.keys {
-            has_samples |= !key.split_once('|').unwrap_or(("", key)).0.is_empty();
-        }
-    }
-    let metadata_limit = output_limit(&mut budget_bytes)?;
-    check_output_usage(
-        estimated_gene_metadata_bytes(checkpoint),
-        metadata_limit,
-        "gene_metadata",
-    )?;
-    atomic_output(path, |partial| {
-        let file = hdf5::File::create_excl(partial)?;
-        let (ids, samples) = metadata(&file, checkpoint, cells, has_samples, false, diagnostics)?;
-        let total_dataset = matrix::<f32>(&file, "matrix", genes, cells)?;
-        let group = file.create_group("layers")?;
-        let narrow = meta.dtype == "uint16";
-        let mut targets = vec![];
-        for name in &meta.layers {
-            targets.push(if narrow {
-                matrix::<u16>(&group, name, genes, cells)?
-            } else {
-                matrix::<u32>(&group, name, genes, cells)?
-            });
-        }
-        let mut cell_offset = 0;
-        let mut overflow = 0u64;
-        for i in 0..checkpoint.manifest.batches.len() {
-            let limit = output_limit(&mut budget_bytes)?;
-            let batch = checkpoint.read_batch_with_limit(i, limit)?;
-            let batch_bytes = batch.estimated_memory_bytes();
-            check_output_usage(
-                batch_bytes.saturating_add(estimated_cell_metadata_bytes(checkpoint, &batch)),
-                limit,
-                "cell_metadata",
-            )?;
-            write_cell_metadata(checkpoint, &batch, &ids, samples.as_ref(), cell_offset)?;
-            let width = batch.keys.len();
-            if width == 0 {
-                continue;
-            }
-            let available = limit.saturating_sub(batch_bytes);
-            let (gene_tile, cell_tile) = loom_tile_shape(genes, width, available)?;
-            for cell_start in (0..width).step_by(cell_tile.max(1)) {
-                let cell_end = (cell_start + cell_tile).min(width);
-                for start in (0..genes).step_by(gene_tile.max(1)) {
-                    let end = (start + gene_tile).min(genes);
-                    let mut total =
-                        ndarray::Array2::<f32>::zeros((end - start, cell_end - cell_start));
-                    for (l, target) in targets.iter().enumerate() {
-                        let mut tile =
-                            ndarray::Array2::<u32>::zeros((end - start, cell_end - cell_start));
-                        for (tile_cell, c) in (cell_start..cell_end).enumerate() {
-                            let row = &batch.layers[l][c];
-                            let first = row.partition_point(|&(g, _)| (g as usize) < start);
-                            let last = row.partition_point(|&(g, _)| (g as usize) < end);
-                            for &(g, v) in &row[first..last] {
-                                let position = (g as usize - start, tile_cell);
-                                tile[position] = v;
-                                total[position] += v as f32;
-                            }
-                        }
-                        if narrow {
-                            let narrowed = tile.mapv(|v| {
-                                if v > u16::MAX as u32 {
-                                    overflow += 1;
-                                }
-                                v.min(u16::MAX as u32) as u16
-                            });
-                            target.write_slice(
-                                narrowed.view(),
-                                (start..end, cell_offset + cell_start..cell_offset + cell_end),
-                            )?;
-                        } else {
-                            target.write_slice(
-                                tile.view(),
-                                (start..end, cell_offset + cell_start..cell_offset + cell_end),
-                            )?;
-                        }
-                    }
-                    total_dataset.write_slice(
-                        total.view(),
-                        (start..end, cell_offset + cell_start..cell_offset + cell_end),
-                    )?;
-                }
-            }
-            cell_offset += width;
-        }
-        if overflow > 0 {
-            log::warn!("{overflow} layer values saturated by --dtype uint16; checkpoints retain exact uint32 counts");
-        }
-        file.flush()?;
-        drop(targets);
-        drop(group);
-        drop(total_dataset);
-        file.close()?;
-        Ok(())
-    })
-}
-fn matrix<T: H5Type>(group: &Group, name: &str, genes: usize, cells: usize) -> Result<Dataset> {
-    let builder = group.new_dataset::<T>().shape((genes, cells));
-    Ok(if genes == 0 || cells == 0 {
-        builder.create(name)?
-    } else {
-        builder
-            .chunk((genes.min(256), cells.min(100)))
-            .deflate(2)
-            .create(name)?
-    })
-}
 
 #[cfg(test)]
 mod tests {
@@ -747,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_and_dense_output_tiles_shrink_to_the_available_budget() {
+    fn sparse_output_tiles_shrink_to_the_available_budget() {
         let batch = SparseBatch {
             keys: vec!["|a".into(), "|b".into(), "|c".into()],
             layers: (0..3)
@@ -762,13 +545,10 @@ mod tests {
         };
         assert_eq!(h5ad_tile_end(&batch, 0, 900).unwrap(), 1);
         assert_eq!(h5ad_tile_end(&batch, 1, 900).unwrap(), 2);
-        let (genes, cells) = loom_tile_shape(1_000, 100, 1_200).unwrap();
-        assert_eq!((genes, cells), (100, 1));
-        assert!(genes * cells * 12 <= 1_200);
     }
 
     #[test]
-    fn streams_all_formats_and_preserves_exact_layers() {
+    fn streams_h5ad_and_preserves_exact_layers() {
         let dir = tempfile::tempdir().unwrap();
         let mut checkpoint =
             Checkpoint::create(&dir.path().join("counts"), Metadata::test_metadata()).unwrap();
@@ -785,9 +565,7 @@ mod tests {
         }
         checkpoint.finish_source(0).unwrap();
         let h5ad = dir.path().join("test.h5ad");
-        let loom = dir.path().join("test.loom");
         write_h5ad_with_budget(&checkpoint, &h5ad, || 256 * 1024).unwrap();
-        write_loom_with_budget(&checkpoint, &loom, || 256 * 1024).unwrap();
         let file = hdf5::File::open(&h5ad).unwrap();
         assert_eq!(
             file.dataset("layers/spliced/data")
@@ -812,18 +590,6 @@ mod tests {
         assert_eq!(
             ids.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
             ["test:a", "test_S:b"]
-        );
-        let file = hdf5::File::open(&loom).unwrap();
-        assert_eq!(
-            file.dataset("layers/spliced")
-                .unwrap()
-                .read_raw::<u32>()
-                .unwrap(),
-            [70_000, 3, 0, 0]
-        );
-        assert_eq!(
-            file.dataset("matrix").unwrap().read_raw::<f32>().unwrap(),
-            [70_000., 3., 2., 2.]
         );
     }
 
@@ -860,9 +626,7 @@ mod tests {
         checkpoint.commit_batch(0, 1, &layers, &keys).unwrap();
         checkpoint.finish_source(0).unwrap();
         let h5ad = dir.path().join("tiled.h5ad");
-        let loom = dir.path().join("tiled.loom");
         write_h5ad_with_budget(&checkpoint, &h5ad, || 512 * 1024).unwrap();
-        write_loom_with_budget(&checkpoint, &loom, || 512 * 1024).unwrap();
 
         let file = hdf5::File::open(&h5ad).unwrap();
         assert_eq!(
@@ -875,58 +639,6 @@ mod tests {
         let x = file.dataset("X/data").unwrap().read_raw::<f32>().unwrap();
         assert_eq!(x.len(), 15_000);
         assert_eq!(&x[..50], &[1.; 50]);
-        let loom = hdf5::File::open(&loom).unwrap();
-        let matrix = loom.dataset("matrix").unwrap().read_raw::<f32>().unwrap();
-        assert_eq!(matrix[0], 1.);
-        assert_eq!(matrix[50 * 100], 2.);
-        assert_eq!(matrix[100 * 100], 3.);
-        let spliced = loom
-            .dataset("layers/spliced")
-            .unwrap()
-            .read_raw::<u32>()
-            .unwrap();
-        assert_eq!(spliced[0], 1);
-        assert_eq!(spliced[51 * 100], 0);
-    }
-
-    #[test]
-    fn loom_dtype_does_not_narrow_h5ad_counts() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut metadata = Metadata::test_metadata();
-        metadata.dtype = "uint16".into();
-        let mut checkpoint = Checkpoint::create(&dir.path().join("counts"), metadata).unwrap();
-        let layers = [
-            ("spliced".into(), array![[70_000], [0]]),
-            ("unspliced".into(), array![[3], [2]]),
-            ("ambiguous".into(), array![[0], [0]]),
-        ]
-        .into();
-        checkpoint
-            .commit_batch(0, 0, &layers, &["|a".into()])
-            .unwrap();
-        checkpoint.finish_source(0).unwrap();
-        let h5ad = dir.path().join("test.h5ad");
-        let loom = dir.path().join("test.loom");
-        write_h5ad(&checkpoint, &h5ad).unwrap();
-        write_loom(&checkpoint, &loom).unwrap();
-
-        let h5ad = hdf5::File::open(h5ad).unwrap();
-        let data = h5ad.dataset("layers/spliced/data").unwrap();
-        assert!(data.dtype().unwrap().is::<u32>());
-        assert_eq!(data.read_raw::<u32>().unwrap(), [70_000]);
-        assert_eq!(
-            h5ad.dataset("X/data").unwrap().read_raw::<f32>().unwrap(),
-            [70_003., 2.]
-        );
-
-        let loom = hdf5::File::open(loom).unwrap();
-        let data = loom.dataset("layers/spliced").unwrap();
-        assert!(data.dtype().unwrap().is::<u16>());
-        assert_eq!(data.read_raw::<u16>().unwrap(), [u16::MAX, 0]);
-        assert_eq!(
-            loom.dataset("matrix").unwrap().read_raw::<f32>().unwrap(),
-            [70_003., 2.]
-        );
     }
 
     #[test]

@@ -67,6 +67,45 @@ fn cli_exposes_runbd_and_inspect_commands() {
     }
 }
 
+#[test]
+fn h5ad_is_the_only_output() {
+    let help_or_error = |args: &[&str]| {
+        let scratch = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_scindere"))
+            .current_dir(scratch.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?} succeeded");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    for command in [
+        "run",
+        "run10x",
+        "runbd",
+        "run-dropest",
+        "run-smartseq2",
+        "write-output",
+    ] {
+        for flag in ["--output-format", "--dtype"] {
+            let stderr = help_or_error(&[command, flag, "x"]);
+            assert!(
+                stderr.contains("unexpected argument"),
+                "{command}: {stderr}"
+            );
+        }
+    }
+    #[cfg(feature = "bam")]
+    for args in [
+        &["run", "a.bam", "g.gtf", "--output", "out.loom"][..],
+        &["run10x", "sample", "g.gtf", "--output", "out.loom"],
+        &["runbd", "a.bam", "g.gtf", "--output", "out.loom"],
+    ] {
+        let stderr = help_or_error(args);
+        assert!(stderr.contains("must end in .h5ad"), "{args:?}: {stderr}");
+    }
+}
+
 #[cfg(feature = "bam")]
 #[test]
 fn runbd_accepts_bare_bam_paths_in_the_working_directory() {

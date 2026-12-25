@@ -89,9 +89,6 @@ pub struct RunBdArgs {
     /// MiB per sort chunk for the built-in Rust barcode sort
     #[arg(long, default_value_t = 2048)]
     pub samtools_memory: usize,
-    /// Output file format: "h5ad" (default, AnnData), "loom", or "both"
-    #[arg(long, default_value = "h5ad")]
-    pub output_format: String,
 }
 
 /// Quantifies RNA molecules from a BD Rhapsody WTA sample.
@@ -137,8 +134,7 @@ pub fn runbd(args: RunBdArgs) -> anyhow::Result<()> {
     let cb_tag = args.cb_tag.clone().unwrap_or_else(|| "CB".to_string());
     let ub_tag = args.ub_tag.clone().unwrap_or_else(|| "MA".to_string());
 
-    // An explicit `--output sample.h5ad` selects the format and output folder.
-    let mut output_format = args.output_format.clone();
+    // `--output sample.h5ad` names the file and its folder.
     let (output_folder, output_stem) = match args.output.as_deref() {
         Some(o) if o != "-" => {
             let path = Path::new(o);
@@ -152,9 +148,10 @@ pub fn runbd(args: RunBdArgs) -> anyhow::Result<()> {
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                output_format = ext.to_string();
-            }
+            anyhow::ensure!(
+                path.extension().is_none_or(|e| e == "h5ad"),
+                "--output must end in .h5ad: {o}"
+            );
             (Some(folder), stem)
         }
         _ => (None, String::new()),
@@ -189,28 +186,18 @@ pub fn runbd(args: RunBdArgs) -> anyhow::Result<()> {
             .to_string()
     };
 
-    // Abort when an output file we are about to write already exists.
-    for ext in ["loom", "h5ad"] {
-        let want = match (ext, output_format.as_str()) {
-            ("loom", "loom" | "both") => true,
-            ("h5ad", "h5ad" | "both") => true,
-            _ => false,
-        };
-        if !want {
-            continue;
-        }
-        let folder = output_folder.clone().unwrap_or_else(|| {
-            Path::new(&bamfile[0])
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("velocyto")
-                .to_string_lossy()
-                .to_string()
-        });
-        let out = Path::new(&folder).join(format!("{sampleid}.{ext}"));
-        if out.exists() {
-            bail!("Output already exists: {}. Aborted!", out.display());
-        }
+    // Abort when the output file already exists.
+    let folder = output_folder.clone().unwrap_or_else(|| {
+        Path::new(&bamfile[0])
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("velocyto")
+            .to_string_lossy()
+            .to_string()
+    });
+    let out = Path::new(&folder).join(format!("{sampleid}.h5ad"));
+    if out.exists() {
+        bail!("Output already exists: {}. Aborted!", out.display());
     }
 
     run_inner_with_options(
@@ -228,12 +215,10 @@ pub fn runbd(args: RunBdArgs) -> anyhow::Result<()> {
         args.samtools_threads,
         args.samtools_memory,
         "0",
-        "uint32",
         &[],
         Some(&cb_tag),
         Some(&ub_tag),
         sample_tag.as_deref(),
-        &output_format,
         // The cell-label index is an integer, not a nucleotide sequence.
         true,
         putative_cell_tag.as_deref(),

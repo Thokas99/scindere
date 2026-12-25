@@ -184,7 +184,6 @@ fn counter(gtf: &str, bam: &str, logic: &str) -> ExInCounter {
         false,
         "0",
         "/tmp".into(),
-        "uint32".into(),
     )
     .unwrap();
     c.umibarcode_str = "MA".into();
@@ -238,28 +237,6 @@ fn read_h5ad_counts(path: &Path, layer: &str) -> BTreeMap<String, BTreeMap<Strin
                 row.insert(gene.clone(), data[i]).is_none(),
                 "duplicate sparse gene entry"
             );
-        }
-        assert!(result.insert(id, row).is_none(), "duplicate CellID");
-    }
-    result
-}
-
-fn read_loom_counts(path: &Path, layer: &str) -> BTreeMap<String, BTreeMap<String, u32>> {
-    let file = hdf5::File::open(path).unwrap();
-    let ids = unique_ids(&file, "col_attrs/CellID");
-    let genes = unique_ids(&file, "row_attrs/Accession");
-    let dataset = file.dataset(&format!("layers/{layer}")).unwrap();
-    assert_eq!(dataset.shape(), [genes.len(), ids.len()]);
-    let values = dataset.read_raw::<u32>().unwrap();
-    let n_cells = ids.len();
-    let mut result = BTreeMap::new();
-    for (cell, id) in ids.into_iter().enumerate() {
-        let mut row = BTreeMap::new();
-        for (gene, accession) in genes.iter().enumerate() {
-            let value = values[gene * n_cells + cell];
-            if value != 0 {
-                row.insert(accession.clone(), value);
-            }
         }
         assert!(result.insert(id, row).is_none(), "duplicate CellID");
     }
@@ -760,7 +737,6 @@ fn cli_checkpoint_resume_and_output_only_without_inputs() {
         checkpoint_dir: root,
         outputfolder: Some(dir.path().join("recovered")),
         sampleid: None,
-        output_format: "both".into(),
         verbose: false,
     })
     .unwrap();
@@ -829,7 +805,6 @@ fn all_classifiers_report_accepted_ambiguous_and_workflow_specific_rejections() 
         if let Some(checkpoint) = resume {
             argv.extend(["--resume-from", checkpoint.to_str().unwrap()]);
         }
-        argv.extend(["--output-format", "both"]);
         crate::commands::run::run(Cli::parse_from(argv).args).unwrap();
     };
     for (mode, rejection_reason) in modes {
@@ -874,11 +849,7 @@ fn all_classifiers_report_accepted_ambiguous_and_workflow_specific_rejections() 
         for layer in layers {
             let h5ad_counts = read_h5ad_counts(&serial_output.join("sample.h5ad"), layer);
             let parallel_h5ad = read_h5ad_counts(&parallel_output.join("sample.h5ad"), layer);
-            let loom_counts = read_loom_counts(&serial_output.join("sample.loom"), layer);
-            let parallel_loom = read_loom_counts(&parallel_output.join("sample.loom"), layer);
-            assert_eq!(h5ad_counts, loom_counts, "{mode}/{layer}");
             assert_eq!(h5ad_counts, parallel_h5ad, "parallel H5AD {mode}/{layer}");
-            assert_eq!(loom_counts, parallel_loom, "parallel Loom {mode}/{layer}");
             let exported_sum: u64 = h5ad_counts
                 .values()
                 .flat_map(|genes| genes.values())
@@ -930,27 +901,15 @@ fn all_classifiers_report_accepted_ambiguous_and_workflow_specific_rejections() 
             unique_ids(&parallel_h5ad, "obs/_index"),
             "cell order differs by thread count: {mode}"
         );
-        let loom = hdf5::File::open(serial_output.join("sample.loom")).unwrap();
-        let parallel_loom = hdf5::File::open(parallel_output.join("sample.loom")).unwrap();
         assert_eq!(
-            unique_ids(&loom, "col_attrs/CellID"),
-            unique_ids(&parallel_loom, "col_attrs/CellID"),
-            "Loom cell order differs by thread count: {mode}"
+            h5ad.dataset("uns/scindere/diagnostics_status")
+                .unwrap()
+                .read_raw::<hdf5::types::VarLenUnicode>()
+                .unwrap()[0]
+                .as_str(),
+            "complete",
+            "{mode}"
         );
-        for (file, path) in [
-            (&h5ad, "uns/scindere/diagnostics_status"),
-            (&loom, "attrs/scindere_diagnostics_status"),
-        ] {
-            assert_eq!(
-                file.dataset(path)
-                    .unwrap()
-                    .read_raw::<hdf5::types::VarLenUnicode>()
-                    .unwrap()[0]
-                    .as_str(),
-                "complete",
-                "{mode}/{path}"
-            );
-        }
     }
 }
 
@@ -985,8 +944,6 @@ fn malformed_tags_are_reported_as_input_record_filters() {
         "ST",
         "--samtools-threads",
         "1",
-        "--output-format",
-        "both",
     ]);
     crate::commands::run::run(args.args).unwrap();
     let report: serde_json::Value =
@@ -1193,8 +1150,6 @@ fn differential_against_original_cli() {
                     "ST",
                     "--samtools-threads",
                     "1",
-                    "--output-format",
-                    "both",
                 ])
                 .output()
                 .unwrap();
@@ -1244,8 +1199,6 @@ fn differential_against_original_cli() {
                 "1",
                 "--count-memory-mb",
                 "256",
-                "--output-format",
-                "both",
                 "--telemetry-jsonl",
                 telemetry.to_str().unwrap(),
             ])
@@ -1281,23 +1234,9 @@ fn differential_against_original_cli() {
             for layer in &checkpoint.manifest.metadata.layers {
                 let reference_h5ad = read_h5ad_counts(&reference_out.join("reference.h5ad"), layer);
                 let optimized_h5ad = read_h5ad_counts(&optimized_out.join("reference.h5ad"), layer);
-                let reference_loom = read_loom_counts(&reference_out.join("reference.loom"), layer);
-                let optimized_loom = read_loom_counts(&optimized_out.join("reference.loom"), layer);
                 assert_eq!(
                     reference_h5ad, optimized_h5ad,
                     "H5AD {case}/{logic}/{layer}"
-                );
-                assert_eq!(
-                    reference_loom, optimized_loom,
-                    "loom {case}/{logic}/{layer}"
-                );
-                assert_eq!(
-                    reference_h5ad, reference_loom,
-                    "reference format counts {case}/{logic}/{layer}"
-                );
-                assert_eq!(
-                    optimized_h5ad, optimized_loom,
-                    "optimized format counts {case}/{logic}/{layer}"
                 );
                 let matrix_total: u64 = optimized_h5ad
                     .values()

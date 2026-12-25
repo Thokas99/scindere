@@ -11,8 +11,6 @@ pub struct WriteOutputArgs {
     pub outputfolder: Option<PathBuf>,
     #[arg(short = 'e', long)]
     pub sampleid: Option<String>,
-    #[arg(long, default_value = "h5ad", value_parser = ["h5ad", "loom", "both"])]
-    pub output_format: String,
     #[arg(short, long)]
     pub verbose: bool,
 }
@@ -27,25 +25,16 @@ pub fn write_output(args: WriteOutputArgs) -> Result<()> {
         .sampleid
         .as_deref()
         .unwrap_or(&checkpoint.manifest.metadata.sample);
-    export_with_budget(&checkpoint, folder, sample, &args.output_format, || {
+    export_with_budget(&checkpoint, folder, sample, || {
         resource_budget.current_safe_capacity_bytes()
     })
 }
-pub fn export(checkpoint: &Checkpoint, folder: &Path, sample: &str, format: &str) -> Result<()> {
-    export_with_budget(checkpoint, folder, sample, format, || usize::MAX)
-}
-
 pub(crate) fn export_with_budget(
     checkpoint: &Checkpoint,
     folder: &Path,
     sample: &str,
-    format: &str,
     mut budget_bytes: impl FnMut() -> usize,
 ) -> Result<()> {
-    ensure!(
-        matches!(format, "h5ad" | "loom" | "both"),
-        "unsupported output format"
-    );
     ensure!(
         checkpoint.manifest.complete(),
         "counting checkpoint is incomplete; resume counting first"
@@ -61,26 +50,14 @@ pub(crate) fn export_with_budget(
     let diagnostics = crate::diagnostics::build_report(checkpoint)?;
     let report_path = folder.join(format!("{sample}.diagnostics.json"));
     write_diagnostics_report(&report_path, &diagnostics.value)?;
-    if matches!(format, "h5ad" | "both") {
-        let path = folder.join(format!("{sample}.h5ad"));
-        log::info!("Streaming H5AD output to {}", path.display());
-        crate::count_output::write_h5ad_with_report_with_budget(
-            checkpoint,
-            &path,
-            &diagnostics,
-            &mut budget_bytes,
-        )?;
-    }
-    if matches!(format, "loom" | "both") {
-        let path = folder.join(format!("{sample}.loom"));
-        log::info!("Streaming loom output to {}", path.display());
-        crate::count_output::write_loom_with_report_with_budget(
-            checkpoint,
-            &path,
-            &diagnostics,
-            &mut budget_bytes,
-        )?;
-    }
+    let path = folder.join(format!("{sample}.h5ad"));
+    log::info!("Streaming H5AD output to {}", path.display());
+    crate::count_output::write_h5ad_with_report_with_budget(
+        checkpoint,
+        &path,
+        &diagnostics,
+        &mut budget_bytes,
+    )?;
     log::info!(
         "Count checkpoints retained at {}",
         checkpoint.root.display()

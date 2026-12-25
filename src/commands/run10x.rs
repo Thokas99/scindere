@@ -39,12 +39,6 @@ pub struct Run10xArgs {
     /// MB of memory per thread for samtools sort
     #[arg(long, default_value_t = 2048)]
     pub samtools_memory: usize,
-    /// dtype for loom layer arrays: "uint32" (default, lossless) or "uint16" (smaller, saturates at 65535)
-    #[arg(short = 't', long, default_value = "uint32")]
-    pub dtype: String,
-    /// Output file format: "h5ad" (default, AnnData), "loom", or "both"
-    #[arg(long, default_value = "h5ad")]
-    pub output_format: String,
     /// Debug dump: save a molecular mapping report every N cells (0 = disabled)
     #[arg(short = 'd', long, default_value = "0")]
     pub dump: String,
@@ -54,8 +48,8 @@ pub struct Run10xArgs {
     /// BAM tag for UMI barcode (overrides auto-detection; e.g. `UB` or `XM`)
     #[arg(long)]
     pub ub_tag: Option<String>,
-    /// Output file path (default: `<samplefolder>/<sampleid>.<format>`).
-    /// Accepts `sample.h5ad`; the extension selects the output format.
+    /// Output file path ending in `.h5ad`
+    /// (default: `<samplefolder>/velocyto/<sampleid>.h5ad`).
     #[arg(short = 'o', long)]
     pub output: Option<String>,
     /// Parallel barcode-counting workers (alias of `--count-threads`)
@@ -103,7 +97,7 @@ pub fn parse_memory(value: &str) -> anyhow::Result<usize> {
 /// delegates to [`run_inner`].
 ///
 /// Checks the CellRanger `_log` file for a successful completion marker and
-/// aborts if the expected output loom file already exists.
+/// aborts if the expected output file already exists.
 ///
 /// Note: Python also loads tSNE projection (`_X`, `_Y`) and graph-based cluster
 /// labels (`Clusters`) into `additional_ca`. Those float column attributes are
@@ -111,9 +105,8 @@ pub fn parse_memory(value: &str) -> anyhow::Result<usize> {
 pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
     let sf = Path::new(&args.samplefolder);
 
-    // An explicit `--output sample.h5ad` selects the format and output folder,
-    // which is the documented form for both 10x and BD Rhapsody commands.
-    let mut output_format = args.output_format.clone();
+    // `--output sample.h5ad` names the file and its folder, the documented form
+    // for both 10x and BD Rhapsody commands.
     let (outputfolder, sampleid) = match args.output.as_deref() {
         Some(o) if o != "-" => {
             let path = Path::new(o);
@@ -132,9 +125,10 @@ pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
                         .to_string_lossy()
                         .into_owned()
                 });
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                output_format = ext.to_string();
-            }
+            anyhow::ensure!(
+                path.extension().is_none_or(|e| e == "h5ad"),
+                "--output must end in .h5ad: {o}"
+            );
             (Some(folder), Some(stem))
         }
         _ => (None, None),
@@ -181,20 +175,9 @@ pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
             .unwrap_or_else(|| "sample".to_string())
     });
 
-    // Abort if any output we are about to write already exists.
-    for ext in ["loom", "h5ad"] {
-        let want = match (ext, output_format.as_str()) {
-            ("loom", "loom" | "both") => true,
-            ("h5ad", "h5ad" | "both") => true,
-            _ => false,
-        };
-        if !want {
-            continue;
-        }
-        let out = Path::new(&outputfolder).join(format!("{sampleid}.{ext}"));
-        if out.exists() {
-            bail!("Output already exists: {}. Aborted!", out.display());
-        }
+    let out = Path::new(&outputfolder).join(format!("{sampleid}.h5ad"));
+    if out.exists() {
+        bail!("Output already exists: {}. Aborted!", out.display());
     }
 
     // Note: Python also loads tsne/clusters files into additional_ca (_X, _Y, Clusters).
@@ -212,10 +195,8 @@ pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
         args.samtools_threads,
         args.samtools_memory,
         &args.dump,
-        &args.dtype,
         args.cb_tag.as_deref(),
         args.ub_tag.as_deref(),
-        &output_format,
         &counting,
     )
 }
@@ -235,10 +216,8 @@ fn run10x_with_options(
     samtools_threads: usize,
     samtools_memory: usize,
     dump: &str,
-    dtype: &str,
     cb_tag: Option<&str>,
     ub_tag: Option<&str>,
-    output_format: &str,
     counting: &crate::commands::run::CountingOptions,
 ) -> anyhow::Result<()> {
     crate::commands::run::run_inner_with_options(
@@ -256,12 +235,10 @@ fn run10x_with_options(
         samtools_threads,
         samtools_memory,
         dump,
-        dtype,
         &[],
         cb_tag,
         ub_tag,
         None,
-        output_format,
         false,
         None,
         counting,

@@ -148,12 +148,10 @@ fn run_and_read_layers(
         1,
         1,
         "0",
-        "uint32",
         &[],
         Some(cb_tag),
         Some(ub_tag),
         None,
-        "h5ad",
         cb_is_integer,
         putative_cell_tag,
         counting,
@@ -387,12 +385,10 @@ fn h5ad_layers_expose_spliced_unspliced_and_ambiguous() {
         1,
         1,
         "0",
-        "uint32",
         &[],
         Some("CB"),
         Some("MA"),
         None,
-        "h5ad",
         true,
         Some("CN"),
         &CountingOptions::default(),
@@ -436,12 +432,10 @@ fn run_diagnostics(
         1,
         1,
         "0",
-        "uint32",
         &[],
         Some("CB"),
         Some("MA"),
         None,
-        "h5ad",
         true,
         Some("CN"),
         counting,
@@ -648,12 +642,10 @@ fn sample_prefix_distinguishes_shared_barcodes_across_samples() {
         1,
         1,
         "0",
-        "uint32",
         &[],
         Some("CB"),
         Some("MA"),
         Some("ST"),
-        "h5ad",
         true,
         Some("CN"),
         &CountingOptions::default(),
@@ -723,12 +715,10 @@ fn native_identifiers_colliding_across_samples_are_rejected() {
         1,
         1,
         "0",
-        "uint32",
         &[],
         Some("CB"),
         Some("MA"),
         Some("ST"),
-        "h5ad",
         true,
         Some("CN"),
         &counting,
@@ -785,12 +775,10 @@ fn native_identifiers_are_unique_when_barcodes_are_disjoint() {
         1,
         1,
         "0",
-        "uint32",
         &[],
         Some("CB"),
         Some("MA"),
         Some("ST"),
-        "h5ad",
         true,
         Some("CN"),
         &counting,
@@ -897,12 +885,10 @@ fn repeated_runs_are_identical_and_settings_gate_resume() {
             1,
             1,
             "0",
-            "uint32",
             &[],
             Some("CB"),
             Some("MA"),
             None,
-            "h5ad",
             true,
             Some("CN"),
             &counting,
@@ -956,10 +942,9 @@ fn repeated_runs_are_identical_and_settings_gate_resume() {
     );
 }
 
-/// H5AD and Loom exports of one run carry the same cell identifiers and the
-/// same per-cell counts, including under native identifiers.
+/// Native identifiers keep the bare cell label in the exported file.
 #[test]
-fn h5ad_and_loom_exports_agree() {
+fn native_identifiers_reach_the_h5ad() {
     let dir = tempfile::tempdir().unwrap();
     let annotation = gtf(dir.path());
     let bam = write_bam(&dir.path().join("bd.bam"), &bd_sam());
@@ -986,12 +971,10 @@ fn h5ad_and_loom_exports_agree() {
         1,
         1,
         "0",
-        "uint32",
         &[],
         Some("CB"),
         Some("MA"),
         None,
-        "both",
         true,
         Some("CN"),
         &counting,
@@ -1012,34 +995,4 @@ fn h5ad_and_loom_exports_agree() {
         .unwrap()
         .read_raw::<u32>()
         .unwrap();
-    let loom = hdf5::File::open(out.path().join("sample.loom")).unwrap();
-    let loom_ids: Vec<String> = loom
-        .dataset("col_attrs/CellID")
-        .unwrap()
-        .read_raw::<hdf5::types::VarLenUnicode>()
-        .unwrap()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(h5ad_ids, loom_ids, "both formats use one identifier style");
-    // Loom is genes-by-cells; the spliced totals must match H5AD's CSR data.
-    let shape = loom.dataset("layers/spliced").unwrap().shape();
-    let loom_values = loom
-        .dataset("layers/spliced")
-        .unwrap()
-        .read_raw::<u32>()
-        .unwrap();
-    let n_cells = loom_ids.len();
-    let loom_total: u32 = (0..n_cells)
-        .map(|cell| {
-            (0..shape[0])
-                .map(|gene| loom_values[gene * n_cells + cell])
-                .fold(0u32, u32::saturating_add)
-        })
-        .fold(0u32, u32::saturating_add);
-    assert_eq!(
-        loom_total,
-        h5ad_spliced.iter().copied().fold(0u32, u32::saturating_add),
-        "spliced totals agree across both formats"
-    );
 }
