@@ -7,7 +7,7 @@
   <a href="https://github.com/Thokas99/scindere/actions/workflows/rust.yml"><img src="https://github.com/Thokas99/scindere/actions/workflows/rust.yml/badge.svg?branch=main" alt="Scindere Rust CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Thokas99/scindere" alt="BSD 2-Clause license"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust&logoColor=white" alt="Rust 1.89 or newer"></a>
-  <img src="https://img.shields.io/badge/version-0.3.0-42566c" alt="Version 0.3.0">
+  <img src="https://img.shields.io/badge/version-0.3.1-42566c" alt="Version 0.3.1">
   <img src="https://img.shields.io/badge/status-in%20development-7655a6" alt="In development">
 </p>
 

@@ -1,11 +1,27 @@
 # Changelog
 
-## Unreleased
+## Scindere 0.3.1 - faster at default settings
 
-- Counting at the default `--count-memory-mb 512` goes much further: far fewer checkpoint batches.
-- Counting allocates less per read, and loading the GTF takes about half as long.
-- The sorted BAM is compressed at level 6 instead of 7: the sort is faster and the file slightly larger.
+On 15 million real 10x reads at default settings, a full run fell from 213 s to 113 s with identical count layers and the same 2.1 GB peak memory (shared 4-core VM).
+
+| Stage | 0.3.0 | 0.3.1 |
+|---|---:|---:|
+| Counting | 126 s | 44 s |
+| BAM sort | 73 s | 58 s |
+| GTF loading | 8.9 s | 4.7 s |
+
+Faster:
+
+- Counting holds molecule evidence for one barcode at a time and charges what it actually keeps to `--count-memory-mb`. At the default 512 MiB, checkpoint batches on the benchmark fell from 9,371 to 106.
+- Counting allocates less per read.
+- Loading the GTF groups transcripts by gene once.
+- The sorted BAM is written at BGZF level 6 instead of 7, which makes the sort faster and the file about 0.7% larger.
+
+Changed:
+
+- A partial 0.3.0 checkpoint cannot be resumed with 0.3.1. Finish it with 0.3.0, or start again.
 - Per-batch count log lines moved from debug to trace.
+- The Python benchmark script is gone; the benchmark page uses `/usr/bin/time -v`.
 
 ## Scindere 0.3.0 - H5AD only, faster, fewer silent errors
 
