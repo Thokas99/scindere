@@ -600,8 +600,11 @@ impl ExInCounter {
             let next_ok = cigar.peek().is_some_and(|(next_op, _)| *next_op == 0);
             match op {
                 0 => {
-                    // BAM_CMATCH
-                    segments.push((p, p + length - 1));
+                    // BAM_CMATCH, and `=`/`X`, whose adjacent runs are one segment.
+                    match segments.last_mut() {
+                        Some(last) if prev_ok => last.1 += length,
+                        _ => segments.push((p, p + length - 1)),
+                    }
                     p += length;
                 }
                 3 => {
@@ -663,9 +666,7 @@ impl ExInCounter {
     /// Reads a repeat-masking GTF file and populates `mask_ivls_by_chromstrand`.
     ///
     /// Adjacent or overlapping repeat intervals within `tolerance` bases are merged
-    /// into a single `Feature`. The chromosome name is normalised by stripping a
-    /// leading `chr`/`Chr`/`CHR` prefix (matching Python's `read_repeats` logic —
-    /// only prefix stripping, NOT the full `normalize_chrom` pipeline).
+    /// into a single `Feature`. Chromosome names go through [`normalize_chrom`].
     ///
     /// Python: read_repeats
     pub fn read_repeats(&mut self, gtf_file: &str, tolerance: i64) -> anyhow::Result<()> {
@@ -709,21 +710,9 @@ impl ExInCounter {
             return Ok(());
         }
 
-        // Strip only the "chr" prefix — matches Python's read_repeats behaviour.
-        // (Python: `if chrom[:3].lower() == "chr": chrom = chrom[3:]`)
-        // Do NOT use normalize_chrom() here; that function also maps chrM→MT and
-        // splits on '_', which read_repeats must not do.
-        let strip_chr = |s: &str| -> String {
-            if s.len() >= 3 && s[..3].to_lowercase() == "chr" {
-                s[3..].to_string()
-            } else {
-                s.to_string()
-            }
-        };
-
         let mut repeat_ivls_list: Vec<Feature> = Vec::new();
         let first = parse_gtf_fields(&gtf_lines[0]);
-        let mut curr_chrom = strip_chr(&first.0);
+        let mut curr_chrom = normalize_chrom(&first.0);
         let mut curr_start = first.3;
         let mut curr_end = first.4;
         let mut curr_strand = first.6.clone();
@@ -732,8 +721,7 @@ impl ExInCounter {
 
         for line in &gtf_lines[1..] {
             let fields = parse_gtf_fields(line);
-            // BUG 2 fix: only strip chr prefix, matching Python read_repeats
-            let chrom = strip_chr(&fields.0);
+            let chrom = normalize_chrom(&fields.0);
             let start = fields.3;
             let end = fields.4;
             let strand = fields.6.clone();
@@ -985,11 +973,7 @@ impl ExInCounter {
             let strand = parts[6];
             let tags = parts[8];
 
-            let chrom = if raw_chrom.len() >= 3 && raw_chrom[..3].to_lowercase() == "chr" {
-                raw_chrom[3..].to_string()
-            } else {
-                raw_chrom.to_string()
-            };
+            let chrom = normalize_chrom(raw_chrom);
             let chromstrand = format!("{chrom}{strand}");
 
             if Some(&chromstrand) != curr_chromstrand.as_ref() {
@@ -1166,6 +1150,10 @@ impl ExInCounter {
         if self.feature_indexes.is_empty() {
             self.build_feature_indexes();
         }
+        // The scan cursor left by a previous BAM would skip this one's early introns.
+        for fi in self.feature_indexes.values_mut() {
+            fi.reset();
+        }
 
         let mut currchrom = String::new();
         let mut set_chromosomes_seen: HashSet<String> = HashSet::new();
@@ -1256,7 +1244,7 @@ impl ExInCounter {
                 rec.cigar().iter().filter_map(|op| op.ok()).map(|op| {
                     let l = op.len() as u32;
                     match op.kind() {
-                        Kind::Match => (0u32, l),
+                        Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => (0u32, l),
                         Kind::Insertion => (1u32, l),
                         Kind::Deletion => (2u32, l),
                         Kind::Skip => (3u32, l),
@@ -1820,7 +1808,9 @@ impl ExInCounter {
                         rec.cigar().iter().filter_map(|op| op.ok()).map(|op| {
                             let l = op.len() as u32;
                             match op.kind() {
-                                Kind::Match => (0u32, l),
+                                Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                                    (0u32, l)
+                                }
                                 Kind::Insertion => (1u32, l),
                                 Kind::Deletion => (2u32, l),
                                 Kind::Skip => (3u32, l),
@@ -2881,25 +2871,24 @@ impl ExInCounter {
 
 // ─── Utility functions ────────────────────────────────────────────────────────
 
+/// Chromosome name shared by BAM, GTF and mask lookups: `chr` is dropped, `chrM`
+/// becomes `MT` and a UCSC scaffold keeps its accession.
+///
 /// Python: chrom normalization in iter_alignments
 pub fn normalize_chrom(chrom: &str) -> String {
-    let s = if chrom.len() >= 3 && chrom[..3].eq_ignore_ascii_case("chr") {
-        let rest = &chrom[3..];
-        if rest == "M" {
-            "MT".to_string()
-        } else {
-            rest.to_string()
-        }
-    } else {
-        chrom.to_string()
+    let rest = match chrom.get(..3) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("chr") => &chrom[3..],
+        _ => return chrom.to_string(),
     };
-    // The '_' split targets UCSC scaffolds (chrN_ACCESSION_random/alt). BD Rhapsody
-    // antibody/SampleTag contigs are pipe-delimited and must be left intact, else e.g.
-    // `IgG|IGHG1_2_3_4|AHS0059|pAbO` -> "2" collides with chr2 and the sort check fails.
-    if s.contains('_') && !s.contains('|') {
-        s.split('_').nth(1).unwrap_or(&s).to_string()
+    if rest == "M" {
+        return "MT".to_string();
+    }
+    // Only `chr` names are split: GRCh38_chr1/GRCm39_chr1 or scaffold_1 would
+    // merge distinct contigs. BD antibody/SampleTag contigs are pipe-delimited.
+    if rest.contains('_') && !rest.contains('|') {
+        rest.split('_').nth(1).unwrap_or(rest).to_string()
     } else {
-        s
+        rest.to_string()
     }
 }
 
@@ -3078,6 +3067,56 @@ mod tests {
         counter.umibarcode_str = "GM".to_string();
         assert_eq!(counter.cellbarcode_str, "GE");
         assert_eq!(counter.umibarcode_str, "GM");
+    }
+
+    #[test]
+    fn gtf_mask_and_bam_share_one_chromosome_naming() {
+        let names = [
+            "chr1",
+            "chrM",
+            "chr1_KI270706v1_random",
+            "GRCh38_chr1",
+            "GRCm39_chr1",
+            "NC_000001.11",
+            "scaffold_1",
+        ];
+        let gtf: String = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                format!("{name}\tt\texon\t100\t199\t.\t+\t.\tgene_id \"G{i}\"; transcript_id \"T{i}\"; exon_number \"1\";\n")
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("genes.gtf");
+        std::fs::write(&path, gtf).unwrap();
+        let mut counter = make_counter();
+        counter
+            .read_transcriptmodels(path.to_str().unwrap())
+            .unwrap();
+        counter.read_repeats(path.to_str().unwrap(), 0).unwrap();
+
+        // These are the keys the BAM side looks up.
+        let mut expected: Vec<String> = names
+            .iter()
+            .map(|name| format!("{}+", normalize_chrom(name)))
+            .collect();
+        expected.sort();
+        assert_eq!(normalize_chrom("chrM"), "MT");
+        let mut unique = expected.clone();
+        unique.dedup();
+        assert_eq!(unique, expected, "contigs must stay distinct");
+        for keys in [
+            counter
+                .annotations_by_chrm_strand
+                .keys()
+                .collect::<Vec<_>>(),
+            counter.mask_ivls_by_chromstrand.keys().collect(),
+        ] {
+            let mut keys: Vec<String> = keys.into_iter().cloned().collect();
+            keys.sort();
+            assert_eq!(keys, expected);
+        }
     }
 
     // ── h5ad output ───────────────────────────────────────────────────────────

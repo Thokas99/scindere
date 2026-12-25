@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Count changes (compare with earlier results before mixing them; do not resume a checkpoint from an earlier build):
+
+- GTF and mask chromosome names are normalised like BAM names, so `chrM` and UCSC scaffold genes are counted; `var` shows `MT` and the scaffold accession. Names without `chr` are no longer split at `_`.
+- Intron validation no longer depends on BAM order with `-c`.
+- `=`/`X` CIGAR reads are counted like `M` instead of dropped.
+
+Other fixes:
+
 - A GTF or mask that cannot be read, and a GTF without exon records, stop the run instead of giving an empty matrix.
 - `runbd` finds the MEX whitelist beside a bare BAM name and reads deflated archives; an archive it cannot use is an error.
 - `run10x` and `runbd` gain the checkpoint, resume, batch and telemetry options of `run`.

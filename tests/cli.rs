@@ -110,16 +110,24 @@ const GTF: &str = concat!(
 /// plus `genes.gtf`.
 #[cfg(feature = "bam")]
 fn write_inputs(dir: &std::path::Path, name: &str) {
+    write_bam(
+        &dir.join(name),
+        concat!(
+            "later\t0\tchr1\t150\t255\t20M\t*\t0\t0\t*\t*\tCB:i:2\tMA:Z:AAAA\tCN:Z:T\tNH:i:1\n",
+            "earlier\t0\tchr1\t120\t255\t20M\t*\t0\t0\t*\t*\tCB:i:1\tMA:Z:AAAA\tCN:Z:T\tNH:i:1\n",
+        ),
+    );
+    std::fs::write(dir.join("genes.gtf"), GTF).unwrap();
+}
+
+#[cfg(feature = "bam")]
+fn write_bam(path: &std::path::Path, records: &str) {
     use noodles_sam::alignment::io::Write;
 
-    let sam = concat!(
-        "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:1000\n",
-        "later\t0\tchr1\t150\t255\t20M\t*\t0\t0\t*\t*\tCB:i:2\tMA:Z:AAAA\tCN:Z:T\tNH:i:1\n",
-        "earlier\t0\tchr1\t120\t255\t20M\t*\t0\t0\t*\t*\tCB:i:1\tMA:Z:AAAA\tCN:Z:T\tNH:i:1\n",
-    );
+    let sam = format!("@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:1000\n{records}");
     let mut reader = noodles_sam::io::Reader::new(sam.as_bytes());
     let header = reader.read_header().unwrap();
-    let mut writer = noodles_bam::io::Writer::new(std::fs::File::create(dir.join(name)).unwrap());
+    let mut writer = noodles_bam::io::Writer::new(std::fs::File::create(path).unwrap());
     writer.write_header(&header).unwrap();
     for record in reader.record_bufs(&header) {
         writer
@@ -127,7 +135,73 @@ fn write_inputs(dir: &std::path::Path, name: &str) {
             .unwrap();
     }
     writer.try_finish().unwrap();
-    std::fs::write(dir.join("genes.gtf"), GTF).unwrap();
+}
+
+/// A single-exon-strand read for `-c` runs: one molecule, UMI `AAAA`.
+#[cfg(feature = "bam")]
+fn read_at(position: u32, cigar: &str) -> String {
+    format!("r\t0\tchr1\t{position}\t255\t{cigar}\t*\t0\t0\t*\t*\tMA:Z:AAAA\tNH:i:1\n")
+}
+
+/// Runs `-c` over `bams` and returns one layer's total from the diagnostics.
+#[cfg(feature = "bam")]
+fn layer_total(dir: &std::path::Path, bams: &[&str], logic: &str, layer: &str) -> u64 {
+    let out = tempfile::tempdir_in(dir).unwrap();
+    let h5ad = out.path().join("out.h5ad");
+    let mut args = vec!["run", "-c"];
+    args.extend(bams);
+    args.extend([
+        "genes.gtf",
+        "--ub-tag",
+        "MA",
+        "--min-molecules",
+        "0",
+        "-l",
+        logic,
+        "--output",
+        h5ad.to_str().unwrap(),
+    ]);
+    succeeds(dir, &args);
+    let report = std::fs::read_to_string(out.path().join("out.diagnostics.json")).unwrap();
+    let key = format!("\"{layer}\": ");
+    let totals = &report[report.find("\"matrix_count_totals\"").unwrap()..];
+    let value = &totals[totals.find(&key).unwrap() + key.len()..];
+    value[..value.find(|c: char| !c.is_ascii_digit()).unwrap()]
+        .parse()
+        .unwrap()
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn intron_validation_does_not_depend_on_bam_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let gtf: String = [(100, 199, 1), (300, 399, 2), (500, 599, 3)]
+        .iter()
+        .map(|(start, end, n)| {
+            format!("chr1\ttest\texon\t{start}\t{end}\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; exon_number \"{n}\";\n")
+        })
+        .collect();
+    std::fs::write(dir.path().join("genes.gtf"), gtf).unwrap();
+    write_bam(&dir.path().join("late.bam"), &read_at(450, "20M"));
+    // Spans the first exon-intron boundary, which validates that intron.
+    write_bam(&dir.path().join("span.bam"), &read_at(190, "20M"));
+    let total = |bams: &[&str]| layer_total(dir.path(), bams, "ValidatedIntrons10X", "unspliced");
+    let forward = total(&["span.bam", "late.bam"]);
+    assert!(forward > 0);
+    assert_eq!(total(&["late.bam", "span.bam"]), forward);
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn sequence_match_and_mismatch_cigars_count_like_m() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("genes.gtf"), GTF).unwrap();
+    // No single run is longer than the 5 bp flank: only joined runs can map.
+    write_bam(&dir.path().join("eqx.bam"), &read_at(120, "4=1X4=1X4=1X4="));
+    assert_eq!(
+        layer_total(dir.path(), &["eqx.bam"], "Default", "spliced"),
+        1
+    );
 }
 
 /// A BD MEX archive holding only the stored `barcodes.tsv` local entry.
