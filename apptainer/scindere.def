@@ -8,8 +8,6 @@ Stage: build
     src /opt/scindere-src/src
 
 %post
-    apt-get update
-    apt-get install -y --no-install-recommends libhdf5-dev pkg-config
     cd /opt/scindere-src
     cargo build --locked --release --bins
     install -Ds target/release/scindere /opt/scindere/bin/scindere
@@ -23,7 +21,7 @@ Stage: runtime
 
 %post
     apt-get update
-    apt-get install -y --no-install-recommends libhdf5-103-1 libgcc-s1
+    apt-get install -y --no-install-recommends libgcc-s1
     rm -rf /var/lib/apt/lists/*
     mkdir -p /work
 

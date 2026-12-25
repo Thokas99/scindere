@@ -55,12 +55,15 @@ regex = "1"
 rand = "0.8"
 # Temp spill files for the pure-Rust BAM tag sort (only needed with `bam`)
 tempfile = { version = "3", optional = true }
-hdf5 = { package = "hdf5-metno", version = "0.15" }
+# Pure-Rust HDF5: no system library, no C compiler.
+rust-hdf5 = { version = "0.8.7", default-features = false, features = ["deflate"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3"
+# libhdf5 reads back every output in the tests; it is not linked into the binary.
+hdf5 = { package = "hdf5-metno", version = "0.15" }
 
 [features]
 # BAM/SAM I/O via the pure-Rust noodles crates. On by default since there is no

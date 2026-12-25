@@ -2,77 +2,84 @@
 use crate::count_checkpoint::{Checkpoint, SparseBatch, SparseRow};
 use crate::diagnostics::DiagnosticsReport;
 use anyhow::{ensure, Context, Result};
-use hdf5::{types::VarLenUnicode, Dataset, Group, H5Type, Location};
-use std::{collections::BTreeMap, fs, path::Path, str::FromStr};
+use rust_hdf5::{types::VarLenUnicode, DatatypeMessage, H5Dataset, H5File, H5Group, H5Type};
+use std::{collections::BTreeMap, fs, path::Path};
 
-fn string_attr(location: &Location, name: &str, value: &str) -> Result<()> {
-    location
-        .new_attr::<VarLenUnicode>()
-        .shape(())
-        .create(name)?
-        .write_scalar(&VarLenUnicode::from_str(value)?)?;
-    Ok(())
+trait StringAttr {
+    fn string_attr(&self, name: &str, value: &str) -> Result<()>;
 }
-fn encoding(location: &Location, kind: &str, version: &str) -> Result<()> {
-    string_attr(location, "encoding-type", kind)?;
-    string_attr(location, "encoding-version", version)
+impl StringAttr for H5Group {
+    fn string_attr(&self, name: &str, value: &str) -> Result<()> {
+        Ok(self.set_attr_string(name, value)?)
+    }
 }
-fn strings(group: &Group, name: &str, values: &[String]) -> Result<()> {
-    let data: Vec<_> = values
-        .iter()
-        .map(|s| VarLenUnicode::from_str(s))
-        .collect::<std::result::Result<_, _>>()?;
-    let ds = string_dataset(group, name, data.len())?;
-    ds.write_raw(&data)?;
-    Ok(())
+impl StringAttr for H5Dataset {
+    fn string_attr(&self, name: &str, value: &str) -> Result<()> {
+        self.new_attr::<VarLenUnicode>()
+            .shape(())
+            .create(name)?
+            .write_string(value)?;
+        Ok(())
+    }
 }
-fn string_dataset(group: &Group, name: &str, len: usize) -> Result<Dataset> {
-    let ds = group
-        .new_dataset::<VarLenUnicode>()
-        .shape(len)
-        .create(name)?;
+fn encoding(object: &impl StringAttr, kind: &str, version: &str) -> Result<()> {
+    object.string_attr("encoding-type", kind)?;
+    object.string_attr("encoding-version", version)
+}
+fn strings(group: &H5Group, name: &str, values: &[String]) -> Result<()> {
+    let ds = string_dataset(group, name, values.len())?;
+    write_strings(&ds, values, 0)
+}
+/// Fixed-length, contiguous, variable-length UTF-8, filled later by slice.
+fn string_dataset(group: &H5Group, name: &str, len: usize) -> Result<H5Dataset> {
+    let mut builder = group
+        .new_dataset::<u8>()
+        .datatype(DatatypeMessage::vlen_string_utf8())
+        .shape([len as u64]);
+    if len == 0 {
+        builder = builder.chunk(&[1]);
+    }
+    let ds = builder.create(name)?;
     encoding(&ds, "string-array", "0.2.0")?;
     Ok(ds)
 }
-fn write_strings(dataset: &Dataset, values: &[String], offset: usize) -> Result<()> {
-    let data: Vec<_> = values
-        .iter()
-        .map(|s| VarLenUnicode::from_str(s))
-        .collect::<std::result::Result<_, _>>()?;
+fn write_strings(dataset: &H5Dataset, values: &[String], offset: usize) -> Result<()> {
+    // HDF5 strings are NUL-terminated: readers would silently cut the value.
+    ensure!(
+        values.iter().all(|s| !s.contains('\0')),
+        "NUL byte in an output string"
+    );
+    let data: Vec<&str> = values.iter().map(String::as_str).collect();
     if !data.is_empty() {
-        dataset.write_slice(&data, offset..offset + data.len())?;
+        dataset.write_vlen_strings_slice(offset as u64, &data)?;
     }
     Ok(())
 }
-fn vector<T: H5Type>(group: &Group, name: &str, len: usize) -> Result<Dataset> {
-    let builder = group.new_dataset::<T>().shape(len);
+fn vector<T: H5Type>(group: &H5Group, name: &str, len: usize) -> Result<H5Dataset> {
+    let builder = group.new_dataset::<T>().shape([len as u64]);
+    // Empty datasets keep the (1,) chunk layout earlier releases wrote.
     Ok(if len == 0 {
-        builder.create(name)?
+        builder.chunk(&[1]).create(name)?
     } else {
-        builder.chunk(len.min(65_536)).deflate(2).create(name)?
+        builder
+            .chunk(&[len.min(65_536) as u64])
+            .deflate(2)
+            .create(name)?
     })
 }
-fn dataframe(group: &Group, index: &str, columns: &[&str]) -> Result<()> {
+fn dataframe(group: &H5Group, index: &str, columns: &[&str]) -> Result<()> {
     encoding(group, "dataframe", "0.2.0")?;
-    string_attr(group, "_index", index)?;
-    let cols: Vec<_> = columns
-        .iter()
-        .map(|s| VarLenUnicode::from_str(s))
-        .collect::<std::result::Result<_, _>>()?;
-    group
-        .new_attr::<VarLenUnicode>()
-        .shape(cols.len())
-        .create("column-order")?
-        .write_raw(&cols)?;
+    group.string_attr("_index", index)?;
+    group.set_attr_string_array("column-order", columns)?;
     Ok(())
 }
 fn metadata(
-    file: &hdf5::File,
+    file: &H5File,
     checkpoint: &Checkpoint,
     cells: usize,
     has_samples: bool,
     diagnostics: &DiagnosticsReport,
-) -> Result<(Dataset, Option<Dataset>)> {
+) -> Result<(H5Dataset, Option<H5Dataset>)> {
     let genes = &checkpoint.manifest.metadata.genes;
     let obs = file.create_group("obs")?;
     dataframe(
@@ -115,12 +122,14 @@ fn metadata(
     for name in ["uns", "obsm", "varm", "obsp", "varp"] {
         let group = file.create_group(name)?;
         encoding(&group, "dict", "0.1.0")?;
+        if name == "uns" {
+            h5ad_provenance(&group, diagnostics)?;
+        }
     }
-    h5ad_provenance(&file.group("uns")?, diagnostics)?;
     Ok((ids, samples))
 }
 
-fn h5ad_provenance(uns: &Group, diagnostics: &DiagnosticsReport) -> Result<()> {
+fn h5ad_provenance(uns: &H5Group, diagnostics: &DiagnosticsReport) -> Result<()> {
     let group = uns.create_group("scindere")?;
     encoding(&group, "dict", "0.1.0")?;
     let value = &diagnostics.value;
@@ -214,7 +223,7 @@ fn estimated_cell_metadata_bytes(checkpoint: &Checkpoint, batch: &SparseBatch) -
                 .saturating_add(sample.len())
                 .saturating_mul(3)
                 .saturating_add(2 * std::mem::size_of::<String>())
-                .saturating_add(std::mem::size_of::<VarLenUnicode>())
+                .saturating_add(std::mem::size_of::<&str>())
         })
         .fold(0usize, usize::saturating_add)
         .saturating_add(128)
@@ -249,8 +258,8 @@ fn ensure_unique_cell_ids(checkpoint: &Checkpoint) -> Result<()> {
 fn write_cell_metadata(
     checkpoint: &Checkpoint,
     batch: &SparseBatch,
-    ids: &Dataset,
-    samples: Option<&Dataset>,
+    ids: &H5Dataset,
+    samples: Option<&H5Dataset>,
     cell_offset: usize,
 ) -> Result<()> {
     let mut cell_ids = Vec::with_capacity(batch.keys.len());
@@ -295,19 +304,15 @@ fn h5ad_tile_end(batch: &SparseBatch, start: usize, available: usize) -> Result<
 }
 
 struct CsrTarget {
-    data: Dataset,
-    indices: Dataset,
-    indptr: Dataset,
+    data: H5Dataset,
+    indices: H5Dataset,
+    indptr: H5Dataset,
     offset: usize,
 }
 impl CsrTarget {
-    fn create<T: H5Type>(group: &Group, cells: usize, genes: usize, nnz: u64) -> Result<Self> {
+    fn create<T: H5Type>(group: &H5Group, cells: usize, genes: usize, nnz: u64) -> Result<Self> {
         encoding(group, "csr_matrix", "0.1.0")?;
-        group
-            .new_attr::<i64>()
-            .shape(2)
-            .create("shape")?
-            .write_raw(&[i64::try_from(cells)?, i64::try_from(genes)?])?;
+        group.set_attr_array_numeric("shape", &[i64::try_from(cells)?, i64::try_from(genes)?])?;
         let len = usize::try_from(nnz)?;
         ensure!(nnz <= i64::MAX as u64, "CSR offset exceeds int64");
         Ok(Self {
@@ -349,12 +354,13 @@ impl CsrTarget {
                 .offset
                 .checked_add(data.len())
                 .context("CSR overflow")?;
-            self.data.write_slice(&data[..], self.offset..end)?;
-            self.indices.write_slice(&indices[..], self.offset..end)?;
+            let (start, count) = ([self.offset as u64], [data.len() as u64]);
+            self.data.write_slice(&start, &count, &data)?;
+            self.indices.write_slice(&start, &count, &indices)?;
             self.offset = end;
         }
         self.indptr
-            .write_slice(&ptr[..], cell_offset..cell_offset + ptr.len())?;
+            .write_slice(&[cell_offset as u64], &[ptr.len() as u64], &ptr)?;
         Ok(())
     }
 }
@@ -373,7 +379,7 @@ fn atomic_output(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result
     let f = fs::File::open(&partial)?;
     f.sync_all()?;
     // Verify the backend can reopen the completed container before publication.
-    hdf5::File::open(&partial)?.close()?;
+    H5File::open(&partial)?.close()?;
     fs::rename(&partial, path)?;
     fs::File::open(
         path.parent()
@@ -445,8 +451,9 @@ pub(crate) fn write_h5ad_with_report_with_budget(
         "gene_metadata",
     )?;
     atomic_output(path, |partial| {
-        let file = hdf5::File::create_excl(partial)?;
-        encoding(&file, "anndata", "0.1.0")?;
+        fs::File::create_new(partial)?;
+        let file = H5File::create(partial)?;
+        encoding(&file.root_group(), "anndata", "0.1.0")?;
         let (ids, samples) = metadata(&file, checkpoint, cells, has_samples, diagnostics)?;
         let mut x =
             CsrTarget::create::<f32>(&file.create_group("X")?, cells, meta.genes.len(), x_nnz)?;
@@ -500,10 +507,6 @@ pub(crate) fn write_h5ad_with_report_with_budget(
                 "layer length mismatch"
             );
         }
-        file.flush()?;
-        drop(targets);
-        drop(group);
-        drop(x);
         file.close()?;
         Ok(())
     })
@@ -639,6 +642,76 @@ mod tests {
         let x = file.dataset("X/data").unwrap().read_raw::<f32>().unwrap();
         assert_eq!(x.len(), 15_000);
         assert_eq!(&x[..50], &[1.; 50]);
+    }
+
+    /// What libhdf5 readers see: strings by value and type, numeric layout and filter.
+    #[test]
+    fn layout_and_strings_survive_a_libhdf5_read_back() {
+        use hdf5::{filters::Filter, types::TypeDescriptor, types::VarLenUnicode};
+        let dir = tempfile::tempdir().unwrap();
+        let mut metadata = Metadata::test_metadata();
+        metadata.genes[0].name = "Gène-α".into();
+        metadata.genes[1].name = "L".repeat(9_000);
+        let mut checkpoint = Checkpoint::create(&dir.path().join("counts"), metadata).unwrap();
+        let long = format!("|{}", "é".repeat(5_000));
+        for key in ["S|a", long.as_str(), "échantillon|c"] {
+            let layers = [
+                ("spliced".into(), array![[1], [2]]),
+                ("unspliced".into(), array![[0], [0]]),
+                ("ambiguous".into(), array![[0], [0]]),
+            ]
+            .into();
+            checkpoint
+                .commit_batch(0, 0, &layers, &[key.into()])
+                .unwrap();
+        }
+        checkpoint.finish_source(0).unwrap();
+        let out = dir.path().join("layout.h5ad");
+        write_h5ad(&checkpoint, &out).unwrap();
+
+        let file = hdf5::File::open(&out).unwrap();
+        let text = |name: &str| {
+            let ds = file.dataset(name).unwrap();
+            assert_eq!(
+                ds.dtype().unwrap().to_descriptor().unwrap(),
+                TypeDescriptor::VarLenUnicode,
+                "{name}"
+            );
+            assert_eq!(ds.chunk(), None, "{name}");
+            ds.read_raw::<VarLenUnicode>()
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(text("var/Gene"), ["Gène-α", &"L".repeat(9_000)]);
+        assert_eq!(
+            text("obs/_index"),
+            [
+                "test_S:a".to_string(),
+                format!("test:{}", &long[1..]),
+                "test_échantillon:c".into()
+            ]
+        );
+        assert_eq!(text("obs/SampleID"), ["S", "", "échantillon"]);
+        for (name, chunk) in [("X/data", 6), ("X/indptr", 4), ("var/Start", 2)] {
+            let ds = file.dataset(name).unwrap();
+            assert_eq!(ds.chunk(), Some(vec![chunk]), "{name}");
+            assert_eq!(ds.filters(), [Filter::Deflate(2)], "{name}");
+            assert!(!ds.is_resizable(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_nul_byte_in_a_gene_name_fails_instead_of_truncating() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut metadata = Metadata::test_metadata();
+        metadata.genes[0].name = "a\0b".into();
+        let mut checkpoint = Checkpoint::create(&dir.path().join("counts"), metadata).unwrap();
+        checkpoint.finish_source(0).unwrap();
+        let out = dir.path().join("nul.h5ad");
+        assert!(write_h5ad(&checkpoint, &out).is_err());
+        assert!(!out.exists());
     }
 
     #[test]
