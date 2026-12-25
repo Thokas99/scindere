@@ -18,6 +18,7 @@ CLAUDE.md
 PRODUCT.md
 WATCHDOG.yml
 .superpowers/
+.hallmark/
 /.internal/planning/
 
 # Local tooling databases, caches and logs
