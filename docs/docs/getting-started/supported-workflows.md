@@ -1,115 +1,118 @@
 ---
-title: Supported Workflows
+title: Supported workflows
 ---
 
+All commands read position-sorted BAM files and an uncompressed GTF of the same genome. All of them except `run-smartseq2` first write a [barcode-sorted copy next to the BAM](quick-start.md#2-count).
 
-Scindere reads position-sorted BAM alignments and a GTF from the same genome
-reference. The generic `run` command accepts one or more BAM files; specialized
-subcommands locate or interpret platform-specific inputs. The `inspect`
-command reports which conventions a BAM uses without counting it.
-
-| Workflow | Command | Main inputs |
+| Workflow | Command | Inputs |
 |---|---|---|
-| Generic BAM | `run` | BAM file(s), GTF and optional barcode whitelist |
-| 10x Genomics | `run10x` | Cell Ranger sample folder and GTF |
+| Generic BAM | `run` | BAM, GTF, optional whitelist |
+| 10x Genomics | `run10x` | Cell Ranger sample folder, GTF |
 | BD Rhapsody WTA | `runbd` | Bioproduct BAM or pipeline folder, GTF |
-| DropEst | `run-dropest` | DropEst-preprocessed BAM and GTF |
-| Smart-seq2 | `run-smartseq2` | One position-sorted BAM per cell; no UMI counting |
-| Any BAM | `inspect` | One position-sorted BAM (read-only inspection) |
+| DropEst | `run-dropest` | DropEst BAM, GTF, barcode list |
+| Smart-seq2 | `run-smartseq2` | One BAM per cell, GTF |
 
 ## Generic BAM
 
-Provide one or more position-sorted BAM files, the matching GTF and optionally
-a barcode whitelist:
-
-~~~sh
-scindere run lane1.bam lane2.bam genes.gtf \
+```sh
+scindere run sample.bam genes.gtf \
   --bcfile barcodes.tsv \
   --cb-tag CB --ub-tag UB \
   --sampleid sample --outputfolder results
-~~~
+```
 
-If cell-barcode or UMI tags are omitted, Scindere uses its tag-detection
-behavior. Use `--sample-tag` when a multi-sample BAM carries sample identity;
-the sample is included in the cell identity. See [Quick Start](quick-start.md)
-for expected output and recovery examples.
+Without `--cb-tag` and `--ub-tag`, Scindere looks for `CB`/`UB` or `XC`/`XM` in the first reads. Name other tags explicitly.
+
+For a BAM that holds several samples, add `--sample-tag` with the tag that names the sample. The sample becomes part of the cell ID.
+
+!!! warning "Merge lanes of one library before counting"
+
+    `run` accepts several BAM files but counts each one separately. A barcode present in two files becomes two rows with the same cell ID. Merge them first:
+
+    ```sh
+    samtools merge sample.bam lane1.bam lane2.bam
+    ```
 
 ## 10x Genomics Cell Ranger
 
-Pass the Cell Ranger sample folder containing `outs/` and its matching GTF.
-Scindere locates the position-sorted BAM and filtered barcode file:
+Pass the sample folder that contains `outs/`:
 
-~~~sh
-scindere run10x /data/cellranger/sample \
-  genes.gtf --output-format h5ad
-~~~
+```sh
+scindere run10x sample/ genes.gtf
+```
 
-The default output folder is `<sample-folder>/velocyto` for compatibility.
-Use the generic `run` command when you need to choose a custom output folder.
-Molecular identifiers are the corrected `UB` tag; a read without it is reported
-as an input filter rather than counted.
-See the [10x example](https://github.com/Thokas99/scindere/blob/main/examples/10x/run.sh).
+Scindere reads:
+
+- `outs/possorted_genome_bam.bam`
+- `outs/filtered_feature_bc_matrix/barcodes.tsv.gz`, or `outs/filtered_gene_bc_matrices/<genome>/barcodes.tsv`
+
+It counts the cells in that barcode list, using the `CB` and `UB` tags. Output goes to `sample/velocyto/sample.h5ad`, named after the folder. Choose another path with `--output`:
+
+```sh
+scindere run10x sample/ genes.gtf --output results/sample.h5ad
+```
+
+`run10x` stops if the output file already exists. It has no `--resume-from`. See [interrupted runs](../user-guide/troubleshooting.md#creating-checkpoint-choose-a-new-path).
 
 ## BD Rhapsody WTA
 
-Pass a `[sample]_Bioproduct.bam` file or the folder that contains it, plus the
-matching GTF. `runbd` applies the platform's documented conventions: the cell
-barcode is an integer cell-label index (`CB`), molecular identifiers are
-RSEC-adjusted (`MA`), and only putative cells (`CN:Z:T`) are counted. The raw
-`MR` sequence is never used as a fallback, so a read without `MA` is reported as
-an input filter instead of being counted.
+Pass the pipeline folder or the `[sample]_Bioproduct.bam` file (`Combined_` prefix accepted):
 
-~~~sh
-# Folder input: discovers the Bioproduct BAM, the RSEC barcode whitelist and
-# the sample name
-scindere runbd /data/bd/sample --gtf genes.gtf
+```sh
+scindere runbd bd/ --gtf genes.gtf
+scindere runbd sample_Bioproduct.bam --gtf genes.gtf --threads 16 --memory 32G --output sample.h5ad
+```
 
-# Explicit BAM input with count controls
-scindere runbd sample_Bioproduct.bam --gtf genes.gtf \
-  --threads 16 --memory 32G --output sample.h5ad
-~~~
+The GTF can be positional or given with `--gtf`. `runbd` applies these conventions:
 
-The whitelist is read from `[sample]_RSEC_MolsPerCell_MEX.zip` (`barcodes.tsv`
-holds integer cell-label indexes) when present; pass `--bcfile` to override it.
-Use `--sample-tag ST` only for a multi-sample BAM, since single-sample
-Bioproduct BAMs carry no `ST` tag. Cell identifiers keep the integer label,
-for example `<sampleid>:1`.
+- `CB` is an integer cell label
+- `MA` (RSEC-adjusted) is the molecular identifier. The raw `MR` tag is never used.
+- only reads with `CN:Z:T` (putative cells) are counted
 
-## Inspecting a BAM
+It reads the whitelist from `[sample]_RSEC_MolsPerCell_MEX.zip` beside the BAM, if present, and writes the extracted list there as `[sample]_RSEC_MolsPerCell_MEX.barcodes.tsv`. Override it with `--bcfile`. Without any whitelist, the [molecule filter](../user-guide/configuration.md#cells-and-identifiers) applies. `--min-molecules 0` keeps every cell.
 
-`inspect` samples the first records of a position-sorted BAM and reports the
-technology, the cell and UMI tags, whether cell labels are integers, how many
-reads come from putative cells, and how many carry a sample tag:
+Add `--sample-tag ST` only for a multiplexed BAM. Single-sample Bioproduct BAMs have no `ST` tag.
 
-~~~sh
-scindere inspect sample.bam
-~~~
+## DropEst
 
-Use it to choose a command before counting; it writes no output files.
+First correct barcodes with a two-column TSV (`original<TAB>corrected`). Export it from the DropEst RDS file in R:
 
-## DropEst and Smart-seq2
+```r
+rds <- readRDS("file.rds")
+write.table(data.frame(names(rds$merge_targets), rds$merge_targets),
+            sep = "\t", quote = FALSE, col.names = FALSE, row.names = FALSE,
+            file = "mapping.tsv")
+```
 
-`run-dropest` accepts DropEst-preprocessed BAM data. The separate
-`dropest-bc-correct` command corrects barcodes from a two-column mapping.
-`run-smartseq2` counts one position-sorted BAM per cell without UMIs.
-Use `scindere --help` and each subcommand's `--help` for the current options.
+Then correct and count:
+
+```sh
+scindere dropest-bc-correct s1_possorted.bam mapping.tsv
+scindere run-dropest correct_s1_possorted.bam genes.gtf --bcfile barcodes_s1.tsv --outputfolder results --sampleid s1
+```
+
+The first command writes `correct_s1_possorted.bam` and `barcodes_s1.tsv`. The name after `barcodes_` is the BAM name up to its first `_`. Always pass that file with `--bcfile`: automatic lookup searches for a different name after correction.
+
+## Smart-seq2
+
+One position-sorted BAM per cell. Reads are counted without UMIs.
+
+```sh
+scindere run-smartseq2 cells/*.bam genes.gtf --outputfolder results --sampleid plate
+```
+
+Cell IDs are `plate:<BAM file name>`. The output has an extra `spanning` layer. Cells with 80 or fewer spliced plus unspliced counts are dropped, and this command has no flag to change that.
 
 ## Slurm and Apptainer
 
-The [Slurm example](https://github.com/Thokas99/scindere/blob/main/examples/slurm/scindere.sbatch)
-sets scheduler resources, count batch controls and JSONL telemetry. Supply its
-input paths with:
+The [Slurm example](https://github.com/Thokas99/scindere/blob/main/examples/slurm/scindere.sbatch) requests 8 CPUs and 64 GB, runs `run` with JSONL telemetry, and writes to `results/`. Submit it from a checkout:
 
-~~~sh
+```sh
 sbatch --export=ALL,\
 BAM=/data/sample.bam,\
 GTF=/ref/genes.gtf,\
 BARCODES=/data/barcodes.tsv \
 examples/slurm/scindere.sbatch
-~~~
+```
 
-The repository also includes an [Apptainer definition](https://github.com/Thokas99/scindere/blob/main/apptainer/scindere.def)
-for a Linux image with HDF5 runtime libraries. The `--count-memory-mb` setting
-caps estimated counting components, not total job RSS. Resource snapshots also
-adjust sorting and checkpoint export to available capacity; annotation and
-runtime overhead remain outside the count estimate. See [Configuration](../user-guide/configuration.md).
+For containers, see [Apptainer installation](installation.md#apptainer).

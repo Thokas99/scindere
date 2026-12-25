@@ -3,11 +3,21 @@ title: Scientific diagnostics and provenance
 ---
 
 
-Each completed run writes `<sample>.diagnostics.json` beside its H5AD/Loom
-outputs. The report is derived from the completed checkpoint and can be
+Each completed run writes `<sample>.diagnostics.json` beside its H5AD
+output. The report is derived from the completed checkpoint and can be
 regenerated with `write-output`; it does not need the original BAM, GTF or
 barcode file. Scientific diagnostics are separate from the operational JSONL
 telemetry stream.
+
+## Read the report
+
+| Key | What it tells you |
+|---|---|
+| `status` | `complete`, `partial` or `unavailable` |
+| `rates` | Share of reads usable and mapped |
+| `filtering.input_records_by_reason` | Why reads were rejected before counting |
+| `rejections` | Why molecules were not assigned a layer |
+| `samples` | The same counters for each sample |
 
 ## Accounting units
 
@@ -44,9 +54,9 @@ candidate_molecules = eligible_molecules + cell_identity_missing
 The last identity keeps a missing output-cell identity from being described as
 eligible. Low-count output filtering occurs after classification. The report
 reconciles accepted molecules with checkpoint layers by adding back
-`filtered_cell_layer_counts` for each layer. The existing output filter uses
-the sum of `spliced` and `unspliced` values and a strict `>80` threshold; its
-scientific behavior is unchanged.
+`filtered_cell_layer_counts` for each layer. Without a barcode whitelist, the
+output filter keeps a cell only if its `spliced` plus `unspliced` sum is greater
+than `--min-molecules` (default 80).
 
 Input and annotation accounting reconcile separately:
 
@@ -71,6 +81,7 @@ counted under two input reasons.
 | `multimapping_disabled` | Multimapping is disabled and `NH` is not 1; all modes. Missing or unreadable `NH` keeps the existing default of 1. |
 | `invalid_cell_barcode` | The configured barcode tag is missing or unreadable; skipped when one-file-per-cell supplies the barcode. |
 | `invalid_umi` | UMI extraction fails because the configured tag is missing/unreadable or its configured extension cannot be extracted. |
+| `not_putative_cell` | Putative-cell filtering is on and the tag value is not `T`, as in `runbd`. A read without the tag stops the run. |
 | `missing_sample_tag` | Sample demultiplexing is configured but the sample tag is missing or unreadable. The sample cannot be attributed. |
 | `barcode_not_whitelisted` | A valid barcode is not retained by an enabled barcode whitelist. |
 | `missing_reference_id` | A mapped record has no reference identifier. |
@@ -149,42 +160,10 @@ The report's rates use these denominators:
 | `annotation_mapping_rate` | `mapped_alignments / usable_alignments` | JSON `null` |
 | `accepted_per_eligible_molecule` | Sum of accepted layers / `eligible_molecules` | JSON `null` |
 
-## Checkpoint persistence
-
-The checkpoint remains format version 2. New manifests may include optional
-`diagnostics_id`, `diagnostics_offset` and `diagnostics_complete` fields. The
-identity names a `diagnostics-<id>.jsonl` sidecar in the checkpoint directory;
-each record also carries that identity and a diagnostics schema version.
-
-For each count batch Scindere writes the immutable count shard, appends and
-syncs its bounded diagnostic delta, then atomically replaces the manifest with
-the new shard, source cursor and sidecar byte offset. Source-completion records
-store filtered records that did not produce a count batch. On resume, bytes
-after the manifest's committed sidecar offset are truncated before more records
-are appended. Missing, malformed, oversized or cross-checkpoint ledger data
-fails closed during report generation. Reprocessed input starts at the last
-committed cursor, so committed diagnostic deltas are not added twice.
-
-This sidecar keeps the manifest and checkpoint version stable without placing
-an ever-growing sample table in the manifest. The optional fields default when
-reading old v2 manifests. Old checkpoints remain readable and resumable; their
-historical diagnostics are unavailable. If counting resumes from one, only new
-progress is recorded and the resulting report is `partial`, never a fabricated
-complete zero history. The same checkpoint-backed report is used by repeated
-exports, so export does not reopen the original BAM.
-
 ## Output provenance
 
 H5AD stores provenance under `uns/scindere`: `scindere_version`,
 `diagnostics_schema_version`, `classification_mode`,
 `classification_settings_json`, `diagnostics_status` and
-`checkpoint_format_version`. Loom stores namespaced `scindere_*` datasets under
-`attrs` beside `LOOM_SPEC_VERSION`. The software version comes from the Cargo
-package version. The count layers, dimensions and values are unchanged. Loom
-`uint16` layers retain their existing saturation behavior; the report's matrix
-totals are exact checkpoint `uint32` totals.
-
-Operational progress and resource events remain in the separate JSONL
-telemetry file. For the field-level report schema, see the generated
-`diagnostics.json` output for a run; consumers should use `schema_version` and
-ignore fields they do not recognize.
+`checkpoint_format_version`. Consumers of `diagnostics.json` should check
+`schema_version` and ignore fields they do not know.

@@ -46,7 +46,7 @@ The published [Rust API reference](https://thokas99.github.io/scindere/api/scind
 
 The library keeps a scoped Clippy allowlist for inherited translation-era lints. Keep it limited to the documented modules and remove allowances when those areas receive behavior-focused cleanup.
 
-The regression suite covers generated BAM fixtures, checkpoint resume and corruption, and exact H5AD/Loom layer values. Do not commit private or identifiable sequencing data; use synthetic fixtures.
+The regression suite covers generated BAM fixtures, checkpoint resume and corruption, and exact H5AD layer values. Do not commit private or identifiable sequencing data; use synthetic fixtures.
 
 ## Compatibility and attribution
 

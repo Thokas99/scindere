@@ -2,63 +2,46 @@
 title: Output and checkpoint recovery
 ---
 
+## Files a run writes
 
-Scindere writes spliced, unspliced and ambiguous molecule counts to H5AD or Loom.
-It also writes `<sample>.diagnostics.json` and embeds software, workflow and
-diagnostic-status provenance in both output formats. See the
-[scientific diagnostics specification](diagnostics.md) for accounting units,
-reason identifiers and report semantics.
+| Path | Content |
+|---|---|
+| `<out>/<sample>.h5ad` | AnnData output, for Scanpy and scVelo |
+| `<out>/<sample>.diagnostics.json` | [Accounting report](diagnostics.md) |
+| `<out>/<sample>.counts/` | Checkpoint |
+| `<bam-dir>/cellsorted_<name>.bam` | Barcode-sorted copy of the input, with `.sort.json` and `.sort.lock` files |
 
-| Format | Matrix orientation | Storage |
-|---|---|---|
-| H5AD (default) | Cells by genes; sparse CSR | `X` is the layer sum as `float32`; layers are exact `uint32` counts |
-| Loom | Genes by cells | `uint32` layers by default; `--dtype uint16` saturates values above 65,535 |
+The default `<out>` is `velocyto/` beside the BAM. `run-smartseq2` writes no sorted copy.
 
-Count batches use dense scratch arrays. Completed batches are stored as sparse
-checkpoint shards and streamed to output; this does not make the counting
-computation fully sparse.
+## H5AD
+
+Cells are rows and genes are columns. Matrices are sparse CSR.
+
+| Field | Content |
+|---|---|
+| `X` | Sum of all layers, `float32` |
+| `layers` | `spliced`, `unspliced`, `ambiguous` as `uint32`; `spanning` with `SmartSeq2` |
+| `obs` index | Cell ID |
+| `obs["SampleID"]` | Sample name, only with `--sample-tag` |
+| `var` index | Gene ID (`Accession`) |
+| `var` columns | `Gene`, `Chromosome`, `Strand`, `Start`, `End` |
+| `uns["scindere"]` | [Provenance](diagnostics.md#output-provenance) |
+
+See [open in Python](../getting-started/quick-start.md#4-open-in-python) and [cell IDs](configuration.md#cells-and-identifiers).
 
 ## Checkpoint format and compatibility
 
-A checkpoint is a durable directory containing metadata, a manifest and
-compressed sparse count-batch shards. The manifest records source progress and
-batch totals. New v2 manifests may also carry an optional diagnostics identity,
-committed sidecar byte offset and completeness flag. Bounded diagnostic deltas
-are stored in a checkpoint-local JSONL ledger; an uncommitted sidecar tail is
-truncated on resume. A writer lock prevents concurrent counting writers.
-Resume validates metadata and every committed shard before continuing.
+A checkpoint is a directory with metadata, a manifest, compressed sparse count shards and a diagnostics ledger. The current format is version 2.
 
-The current format is version 2. The reader migrates version 1 checkpoints to
-version 2 during resume. The Scindere rebrand did not change serialization,
-default paths or count settings, so matching `velocyto-rs-lite` checkpoints
-remain readable.
+**Resume** requires:
 
-Parallel barcode workers produce ordered partitions that are written together
-as one existing v2 shard for each committed batch. Worker count is a scheduling
-setting, not part of checkpoint identity, and can change when resuming a run.
+- the same Scindere version
+- the same BAM, GTF, whitelist and mask, compared by path, size and modification time
+- the same tags, logic, UMI, filtering, and identifier settings
+- the sorted BAM from the first run, unchanged
 
-Older v2 checkpoints without diagnostic metadata remain readable and resumable.
-Their historical diagnostics are reported as unavailable. A resumed legacy
-checkpoint records only newly counted work and reports partial diagnostics;
-the unavailable history is never treated as zero.
+You may change the worker count, batch size and memory limit. Resume validates every committed shard before it continues. A lock stops two processes from counting into one checkpoint.
 
-Resume compares canonical input paths, file sizes, modification times and
-counting settings. These checks are not cryptographic content hashes. Shard
-checks are structural validation, not cryptographic checksums. Keep the original
-inputs and settings when resuming. Incompatible serialization changes require a
-versioned migration and a compatibility note.
+**Export** does not need the inputs. [`write-output`](../getting-started/quick-start.md#resume-or-export) reads completed checkpoints in format 1 or 2, including those from earlier builds and from `velocyto-rs-lite`.
 
-## Resume or export
-
-Resume an interrupted run with the same inputs and options:
-
-```sh
-scindere run sample.bam genes.gtf --bcfile barcodes.tsv --cb-tag CB --ub-tag UB \
-  --sampleid sample --outputfolder results --resume-from results/sample.counts
-```
-
-Export a completed checkpoint without reopening the BAM or GTF:
-
-```sh
-scindere write-output results/sample.counts --outputfolder results --output-format h5ad
-```
+Input checks are not content hashes, and shard checks are structural, not cryptographic. A change to serialization needs a versioned migration and a compatibility note.

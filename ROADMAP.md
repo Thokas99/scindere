@@ -4,7 +4,7 @@ This page tracks implemented work, remaining work and the evidence required to c
 
 ## 1. Global memory accounting and resource-aware execution — Partial
 
-- **Implemented:** Shared Slurm, cgroup v2 and host-memory snapshots with a 15% reserve; scheduler-aware sort limits; counting estimates for reads, evidence, dense scratch, cell keys and checkpoint conversion; adaptive complete-barcode batches; budgeted sparse-shard decoding and tiled H5AD/Loom export; additive resource telemetry.
+- **Implemented:** Shared Slurm, cgroup v2 and host-memory snapshots with a 15% reserve; scheduler-aware sort limits; counting estimates for reads, evidence, dense scratch, cell keys and checkpoint conversion; adaptive complete-barcode batches; budgeted sparse-shard decoding and tiled H5AD export; additive resource telemetry.
 - **Remaining:** Bound annotation loading and runtime overhead; calibrate estimates against process RSS and scheduler usage using constrained cgroups, Slurm jobs and representative BAMs. The estimate is not a process-wide RSS limit.
 - **Validation:** Synthetic regressions cover shrinking budgets, oversized groups, checkpoint retention and exact resumed/tiled output. The item remains Partial until constrained cgroup/Slurm and representative-BAM measurement gates pass.
 
@@ -17,7 +17,7 @@ This page tracks implemented work, remaining work and the evidence required to c
 ## 3. Memory-aware parallel barcode counting — Partial
 
 - **Implemented:** The generic `run` command accepts `--count-threads` (default 1). Complete raw-barcode groups are partitioned deterministically; workers share immutable annotation intervals and use local cursors, diagnostics and dense scratch. The remaining estimated molecule-evidence budget is divided among workers. Results are committed in input order into one unchanged checkpoint-v2 shard per flush, and thread count is not part of checkpoint identity.
-- **Evidence:** Synthetic regressions compare serial and two-worker diagnostics, checkpoint cursors, cell order and exact H5AD/Loom counts across all eight logic modes. A completed parallel checkpoint resumes with a different worker count without changing its diagnostics report.
+- **Evidence:** Synthetic regressions compare serial and two-worker diagnostics, checkpoint cursors, cell order and exact H5AD counts across all eight logic modes. A completed parallel checkpoint resumes with a different worker count without changing its diagnostics report.
 - **Remaining:** Measure throughput and memory on a large multi-cell synthetic workload and representative BAMs; inject interruption during parallel counting/checkpoint publication and verify deterministic recovery. The count-component estimate does not capture all thread stacks or transient overlap vectors.
 - **Validation:** The roadmap item remains Partial until large-workload memory/performance and interrupted-run recovery gates pass.
 
@@ -29,7 +29,7 @@ This page tracks implemented work, remaining work and the evidence required to c
 
 ## 5. Scientific diagnostics and reporting — Implemented; performance validation limited
 
-- **Implemented:** Stable record-, alignment- and molecule-level reason identifiers; accepted ambiguous/workflow layer outcomes; bounded run/sample aggregation; v2-compatible committed diagnostics sidecar and partial legacy recovery; offline versioned JSON report; checkpoint, H5AD and Loom provenance; matrix and accounting reconciliation.
+- **Implemented:** Stable record-, alignment- and molecule-level reason identifiers; accepted ambiguous/workflow layer outcomes; bounded run/sample aggregation; v2-compatible committed diagnostics sidecar and partial legacy recovery; offline versioned JSON report; checkpoint, H5AD provenance; matrix and accounting reconciliation.
 - **Evidence:** Synthetic BAM regressions exercise all eight accepted mode names, known intron exclusions, malformed tags, interrupted sidecar writes, legacy v2 checkpoints, repeated offline export and both output formats. A 200,000-read synthetic benchmark compares the existing compact-evidence baseline to diagnostics-enabled counting; results and scope are recorded in the [benchmark report](https://thokas99.github.io/scindere/docs/reference/benchmarks/).
 - **Remaining:** Validate counting overhead and peak memory with representative production BAMs and benchmark output/report generation on realistic multi-sample checkpoints. Synthetic measurements do not close those production gates.
 - **Specification:** [Scientific diagnostics](https://thokas99.github.io/scindere/docs/user-guide/diagnostics/).

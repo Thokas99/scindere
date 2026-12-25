@@ -16,88 +16,46 @@ single-nucleus BAM alignments with a genome-matched GTF. It supports RNA velocit
 analysis but does not infer velocity; molecule classification follows velocyto.
 
 <p align="center">
-  <img src="https://thokas99.github.io/scindere/assets/quantification-workflow.svg" alt="BAM, GTF and barcode inputs are grouped and classified into bounded batches, sparse checkpoints, then H5AD or Loom count layers." width="100%">
+  <img src="https://thokas99.github.io/scindere/assets/quantification-workflow.svg" alt="BAM, GTF and barcode inputs are grouped by barcode, classified, counted in bounded batches with sparse checkpoints, then written as H5AD count layers." width="400">
 </p>
 
-## Capabilities
+## Install
 
-- **Memory-aware processing:** adapts complete-barcode batches and checkpoint export to available memory.
-- **Recoverable execution:** resumes validated checkpoints and exports completed runs without source alignments.
-- **Scientific diagnostics:** writes checkpoint-backed, reconciled molecule accounting and versioned H5AD/Loom provenance.
-- **Efficient storage:** commits compressed sparse count shards and streams them to output.
-- **Platform flexibility:** generic BAM, 10x Genomics, BD Rhapsody WTA, DropEst and Smart-seq2 workflows.
-- **Interoperability:** H5AD or Loom output with separate spliced, unspliced and ambiguous layers.
-- **Inspectable inputs:** `inspect` reports the conventions a BAM uses before counting it.
-- **HPC readiness:** Slurm and Apptainer examples, telemetry and scheduler-aware memory controls.
-
-The `--count-memory-mb` option caps estimated counting components, not total
-process RSS. Resource snapshots also adjust sorting, counting and checkpoint
-export to Slurm, cgroup or host memory capacity. Annotation and runtime overhead
-remain outside the counting estimate.
-
-The generic `run` command also accepts `--count-threads` to classify complete
-barcode groups in parallel. It defaults to one worker and shares the configured
-counting-memory estimate across workers.
-
-## Installation
-
-Requires Rust 1.89 or newer and HDF5 development libraries (plus `pkg-config` on
-Unix-like build hosts). See the [installation guide](https://thokas99.github.io/scindere/docs/getting-started/installation/).
+You need Rust 1.89 or newer, HDF5 development libraries and, on Unix-like hosts, `pkg-config`. See the [installation guide](https://thokas99.github.io/scindere/docs/getting-started/installation/).
 
 ~~~sh
-cargo install --locked \
-  --git \
-  https://github.com/Thokas99/scindere \
-  --branch main
+cargo install --locked --git https://github.com/Thokas99/scindere --branch main
 scindere --version
 ~~~
 
 ## Quick start
 
-Inspect a BAM's conventions, then count with the matching command. `runbd`
-covers BD Rhapsody WTA, `run10x` CellRanger output, and `run` any other
-position-sorted BAM whose cell and UMI tags you pass explicitly:
+Use position-sorted BAM files and an **uncompressed** GTF of the same genome. Scindere writes a barcode-sorted copy of the BAM next to the input, so that folder must be writable.
 
 ~~~sh
+# Which tags does this BAM use?
 scindere inspect sample.bam
+
+# 10x Genomics Cell Ranger sample folder
+scindere run10x sample/ genes.gtf
+
+# BD Rhapsody WTA pipeline folder
+scindere runbd bd/ --gtf genes.gtf
+
+# Other BAM with cell and UMI tags
+scindere run sample.bam genes.gtf --cb-tag CB --ub-tag UB \
+  --sampleid sample --outputfolder results
 ~~~
 
-~~~sh
-# BD Rhapsody WTA: integer `CB` labels, RSEC-adjusted `MA` UMIs, `CN` cells
-scindere runbd sample/ --gtf genes.gtf
-scindere runbd sample.bam --gtf genes.gtf --threads 16 --memory 32G --output sample.h5ad
+Each run writes an H5AD file with `spliced`, `unspliced` and `ambiguous` layers, a diagnostics report and a checkpoint.
 
-# Keep every cell and the platform's own cell identifier
-scindere runbd sample/ --gtf genes.gtf --min-molecules 0 --no-sample-prefix
+## Documentation
 
-# 10x Genomics CellRanger sample folder
-scindere run10x sample/ --gtf genes.gtf
-
-# Generic BAM with explicit tags
-scindere run sample.bam --gtf genes.gtf --cell-tag CB --umi-tag MA
-~~~
-
-Every command writes `sample.h5ad` (or `.loom` with `--output-format loom`) and
-retains a resumable `sample.counts` checkpoint. The H5AD layers read directly
-through AnnData:
-
-```python
-import scanpy as sc
-
-adata = sc.read_h5ad("sample.h5ad")
-adata.layers["spliced"]
-adata.layers["unspliced"]
-adata.layers["ambiguous"]
-```
-
-Find [Quick Start](https://thokas99.github.io/scindere/docs/getting-started/quick-start/), [supported workflows](https://thokas99.github.io/scindere/docs/getting-started/supported-workflows/) and [output and recovery](https://thokas99.github.io/scindere/docs/user-guide/output/).
-
-## Benchmarks
-
-A synthetic 200,000-read case measured 0.112 s median count time versus 0.121 s
-for the map-based baseline, with no measurable RSS change. This fixture does not
-establish production performance or whole-job memory use; see the
-[benchmark methods and results](https://thokas99.github.io/scindere/docs/reference/benchmarks/).
+- [Quick start](https://thokas99.github.io/scindere/docs/getting-started/quick-start/): inspect, count, open in Python, resume
+- [Supported workflows](https://thokas99.github.io/scindere/docs/getting-started/supported-workflows/): 10x, BD Rhapsody, DropEst, Smart-seq2, Slurm
+- [Command reference](https://thokas99.github.io/scindere/docs/user-guide/configuration/): flags, defaults, coming from velocyto
+- [Output and recovery](https://thokas99.github.io/scindere/docs/user-guide/output/)
+- [Benchmarks](https://thokas99.github.io/scindere/docs/reference/benchmarks/): synthetic workloads only; they do not establish production performance
 
 ## Citation, credits and license
 

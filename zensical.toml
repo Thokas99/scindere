@@ -4,33 +4,33 @@ site_url = "https://thokas99.github.io/scindere/"
 site_description = "Resource-aware RNA splicing quantification for single-cell transcriptomics."
 repo_url = "https://github.com/Thokas99/scindere"
 site_dir = "target/zensical"
-exclude_docs = "/superpowers/"
-extra_css = ["assets/scindere.css"]
+extra_css = ["https://cdn.jsdelivr.net/gh/Thokas99/bixverse-dotgithub@d5cdd7e/assets/mkdocs/bixverse.css", "assets/scindere.css"]
 extra_javascript = ["assets/header-controls.js"]
 nav = [
-  { "Scindere" = "index.md" },
-  { "Documentation" = [
-    "docs/index.md",
-    { "Getting Started" = ["docs/getting-started/index.md", "docs/getting-started/installation.md", "docs/getting-started/quick-start.md", "docs/getting-started/supported-workflows.md"] },
-    { "User Guide" = ["docs/user-guide/index.md", "docs/user-guide/configuration.md", "docs/user-guide/output.md", "docs/user-guide/diagnostics.md", "docs/user-guide/troubleshooting.md"] },
-    { "Reference" = ["docs/reference/index.md", "docs/reference/architecture/overview.md", "docs/reference/benchmarks/index.md", "docs/reference/api.md"] },
-    { "About" = ["docs/about/index.md", "docs/about/citation.md"] },
-  ] },
+  { "Home" = "index.md" },
+  { "Get started" = ["docs/getting-started/installation.md", "docs/getting-started/quick-start.md", "docs/getting-started/supported-workflows.md"] },
+  { "User guide" = ["docs/user-guide/configuration.md", "docs/user-guide/output.md", "docs/user-guide/diagnostics.md", "docs/user-guide/troubleshooting.md"] },
+  { "Developer" = ["docs/reference/architecture/overview.md", "docs/reference/benchmarks/index.md", "docs/reference/api.md"] },
+  { "Citation" = "docs/about/citation.md" },
 ]
 
 [project.theme]
 logo = "assets/scindere-mark.svg"
 favicon = "assets/scindere-mark.svg"
-features = ["navigation.indexes", "navigation.top", "content.code.copy", "search.highlight"]
+font = false
+features = ["navigation.tabs", "navigation.top", "content.code.copy", "search.highlight"]
 
+# Dark is listed first, so it is the fallback; a light OS gets the light scheme.
 [[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
 scheme = "slate"
-primary = "teal"
-accent = "deep purple"
+primary = "custom"
+accent = "custom"
 toggle = { icon = "lucide/sun", name = "Switch to light mode" }
 
 [[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
 scheme = "default"
-primary = "teal"
-accent = "deep purple"
+primary = "custom"
+accent = "custom"
 toggle = { icon = "lucide/moon", name = "Switch to dark mode" }

@@ -1,32 +1,23 @@
 /* Hallmark · v2.0.0 · modern-minimal · built: Zensical · redesign: polish */
-/* Critique: Keep a compact technical reading surface; make keyboard focus visible. */
+/* Scindere additions to the shared bixverse docs style, which loads first. */
 
-:root {
-  --scindere-link-light: #006c63;
-  --scindere-accent-light: #603b91;
-  --scindere-link-dark: #70d7c8;
-  --scindere-accent-dark: #c9abf6;
+/* Keep the Scindere mark: the shared sheet paints its own logo over the image. */
+.md-logo.md-logo.md-logo {
+  background: none;
 }
 
-[data-md-color-scheme="default"] {
-  --md-typeset-a-color: var(--scindere-link-light);
-  --md-accent-fg-color: var(--scindere-accent-light);
+.md-header__button.md-logo img,
+.md-nav__button.md-logo img {
+  visibility: visible;
 }
 
-[data-md-color-scheme="slate"] {
-  --md-typeset-a-color: var(--scindere-link-dark);
-  --md-accent-fg-color: var(--scindere-accent-dark);
+/* SVG images pick their light or dark colours from the page scheme, not the OS. */
+[data-md-color-scheme="default"] img {
+  color-scheme: light;
 }
 
-.md-typeset :is(p, li) {
-  max-inline-size: 60ch;
-  text-wrap: pretty;
-}
-
-.md-typeset img[src$="/scindere-mark.svg"],
-.md-typeset img[src="assets/scindere-mark.svg"] {
-  inline-size: 7rem;
-  block-size: auto;
+[data-md-color-scheme="slate"] img {
+  color-scheme: dark;
 }
 
 .md-typeset a:focus-visible,
@@ -35,6 +26,31 @@
   outline-offset: 3px;
 }
 
-.md-typeset a:active {
-  color: var(--md-accent-fg-color);
+/* Phones: fit wide tables, and stack the rows that start with an identifier so
+   it gets the full width instead of being cut off or broken mid-word. */
+@media screen and (max-width: 44.9375em) {
+  .md-typeset table:not([class]) {
+    font-size: 0.6rem;
+  }
+
+  .md-typeset table:not([class]) :is(th, td) {
+    min-width: 0;
+    padding: 0.6em 0.4em;
+  }
+
+  /* Aligned (numeric) columns keep their table so the headers stay. */
+  .md-typeset table:has(td:first-child > code:first-child):not(:has(td[style])),
+  .md-typeset table:has(td:first-child > code:first-child):not(:has(td[style])) :is(tbody, tr, td),
+  .md-typeset__table:has(td:first-child > code:first-child):not(:has(td[style])) {
+    display: block;
+  }
+
+  .md-typeset table:has(td:first-child > code:first-child):not(:has(td[style])) thead {
+    display: none;
+  }
+
+  .md-typeset table:has(td:first-child > code:first-child):not(:has(td[style])) td + td {
+    border-top: 0;
+    padding-top: 0;
+  }
 }

@@ -2,8 +2,7 @@
 title: Installation
 ---
 
-
-Scindere is currently installed from the Git repository. The Cargo package is marked not publishable.
+Install Scindere from its Git repository. It is not published on crates.io.
 
 ## Requirements
 
@@ -18,7 +17,7 @@ sudo apt-get update
 sudo apt-get install -y build-essential libhdf5-dev pkg-config
 ```
 
-The `hdf5-metno` dependency links against system HDF5. This is required even when building with `--no-default-features`. The BAM feature uses noodles crates and does not require HTSlib.
+The system HDF5 library is required even with `--no-default-features`. The executable links to it, so execution hosts need the HDF5 runtime library too. HTSlib and samtools are not needed.
 
 ## Install from Git
 
@@ -27,23 +26,19 @@ cargo install --locked --git https://github.com/Thokas99/scindere --branch main
 scindere --version
 ```
 
-To build and install from a local checkout:
+From a local checkout:
 
 ```sh
 cargo install --locked --path .
 ```
 
-The executable is installed as `scindere`. The package also exposes the `scindere` Rust library.
-
-## Build without BAM support
-
-The no-default-features build compiles the dependency-light CLI and library path. BAM-based run commands are unavailable in this configuration.
-
-```sh
-cargo build --locked --no-default-features
-cargo test --locked --no-default-features
-```
+The executable is named `scindere`.
 
 ## Apptainer
 
-The repository includes an [Apptainer definition](https://github.com/Thokas99/scindere/blob/main/apptainer/scindere.def) for building a Linux image with HDF5 runtime libraries.
+Build an image from the [definition file](https://github.com/Thokas99/scindere/blob/main/apptainer/scindere.def). Run this from the root of a checkout:
+
+```sh
+apptainer build scindere.sif apptainer/scindere.def
+apptainer run scindere.sif --version
+```

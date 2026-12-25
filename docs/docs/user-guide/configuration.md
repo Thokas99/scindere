@@ -1,35 +1,122 @@
 ---
-title: Configuration and resource controls
+title: Command reference
 ---
 
+`scindere <command> --help` lists each command's arguments.
 
-The generic `run` command exposes count and sort controls. Specialized commands use their existing defaults.
+| Command | Arguments | Purpose |
+|---|---|---|
+| `run` | `BAM... GTF` | Count a generic BAM |
+| `run10x` | `FOLDER GTF` | Count a Cell Ranger sample |
+| `runbd` (`run-bd`) | `SAMPLE GTF` | Count BD Rhapsody WTA |
+| `run-dropest` | `BAM GTF` | Count a DropEst BAM |
+| `run-smartseq2` | `BAM... GTF` | Count one BAM per cell |
+| `inspect` | `BAM` | Report tags, write nothing |
+| `write-output` | `CHECKPOINT_DIR` | Export a completed checkpoint |
+| `dropest-bc-correct` | `BAM MAPPING` | Correct DropEst barcodes |
 
-| Option | Default | Effect |
-|---|---:|---|
-| `--cell-batch-size N` | 100 | Maximum raw barcodes in a batch; memory can flush a batch earlier, and a barcode group stays intact |
-| `--count-memory-mb N` | 512 | Ceiling for estimated read, molecule-evidence, dense-scratch, cell-key and checkpoint-conversion components |
-| `--min-molecules N` | 80 | Minimum spliced+unspliced molecules for a cell to reach the output; `0` keeps every cell |
-| `--count-threads N` | 1 | Parallel workers for complete barcode groups in the generic `run` command |
-| `--no-sample-prefix` | off | Keep the barcode alone as the cell identifier instead of `sampleid:sample:bc` |
-| `--samtools-threads N` | 16 | Threads used by barcode sorting |
-| `--samtools-memory N` | 2048 MiB | Sort memory setting per chunk |
-| `--telemetry-jsonl PATH` | off | Append structured phase and progress events |
+`-v, --verbose` enables debug logs on every command. In the tables below, "counting commands" means the first five.
 
-`--count-memory-mb` estimates counting components; it is not a process-wide RSS cap or an output limit. The run also samples current memory capacity from Slurm requests, cgroup v2 limits, or host `MemAvailable`, reserves 15% of the selected ceiling, and applies the remaining capacity to sorting, counting and checkpoint export. If no source is usable, Scindere uses host availability or a conservative 512 MiB fallback. Counting resamples capacity between complete raw-barcode groups. Checkpoint export decodes one sparse batch at a time and sizes H5AD and Loom conversion tiles to the available output capacity.
+## Output
 
-Annotation loading and runtime overhead are not bounded by `--count-memory-mb`, so observed process RSS can exceed the count-component estimate. The estimate is a planning control, not a hard RSS limit. If one raw-barcode group exceeds the effective capacity, Scindere stops and keeps committed checkpoints; reducing `--cell-batch-size` helps only when several groups share a batch. Increase `--count-memory-mb` when that ceiling is the limit, or request more Slurm/container memory when shared capacity is the limit. See the [architecture overview](../reference/architecture/overview.md) for accounting boundaries and the [repository roadmap](https://github.com/Thokas99/scindere/blob/main/ROADMAP.md) for remaining measurement gates.
+!!! note "`-o` has two meanings"
 
-`--count-threads` defaults to one. Higher values classify independent complete raw-barcode groups concurrently. Workers share read-only annotation intervals and divide the batch's remaining estimated memory budget; if several groups exceed that budget together, Scindere retries them as complete groups. Worker count changes scheduling only, so an unfinished checkpoint can be resumed with a different value.
+    On `run`, `run-dropest`, `run-smartseq2` and `write-output`, `-o` is `--outputfolder`. On `run10x` and `runbd`, `-o` is `--output`, a file.
 
-A barcode group is never split between batches. If one group exceeds the count budget, the command reports an error and retains previously committed checkpoints. Lowering the batch size helps when batches contain multiple groups; increase the count budget when a single group is too large.
+| Option | Commands | Effect |
+|---|---|---|
+| `--outputfolder DIR` | `run`, `run-dropest`, `run-smartseq2`, `write-output` | Output folder. Default: `velocyto/` beside the BAM. For `write-output`: the checkpoint's parent |
+| `--output FILE` | `run`, `run10x`, `runbd` | `.h5ad` path. Sets folder and sample name |
+| `-e, --sampleid NAME` | all counting commands except `run10x`; `write-output` | File stem and cell ID prefix |
 
-## Cell filtering and identifiers
+Without `--sampleid` or `--output`, `run10x` uses the folder name and `runbd` uses the BAM name. `run`, `run-dropest` and `run-smartseq2` use the BAM name plus a random suffix.
 
-`--min-molecules` sets the minimum spliced+unspliced molecules for a cell to reach the output. The inherited threshold is 80, the comparison is exclusive, and `--min-molecules 0` keeps every cell. Supplying a barcode whitelist (`--bcfile`) takes precedence, so whitelisted cells are not filtered by molecule count. Excluded cells are reported as `output_cells_filtered_low_counts` in the diagnostics report.
+## Input and tags
 
-Cell identifiers name the sample of origin by default (`sampleid:sample:bc`). `--no-sample-prefix` keeps the native barcode alone, which is useful when downstream tooling expects the platform's own identifier. Because the sample of origin still participates in the counting key, an export with native identifiers fails rather than merge two cells that would then share an identifier. Both settings are recorded in the checkpoint, so resuming a run requires the same values.
+| Option | Commands | Effect |
+|---|---|---|
+| `-b, --bcfile FILE` | `run`, `runbd`, `run-dropest` | Barcode whitelist, one per line, plain or `.gz` |
+| `--cb-tag TAG` | `run`, `run10x`, `runbd` | Cell-barcode tag. `run` also accepts `--cell-tag` |
+| `--ub-tag TAG` | `run`, `run10x`, `runbd` | UMI tag. `run` also accepts `--umi-tag` |
+| `--sample-tag TAG` | `run`, `runbd` | Tag naming the sample in a multi-sample BAM |
+| `-m, --mask GTF` | counting commands | Intervals to mask, such as repeats. `--repmask` on `run-dropest` and `run-smartseq2` |
+| `--gtf GTF` | `runbd` | Annotation, instead of the positional argument |
+| `--cb-is-integer` | `run` | Read the cell barcode as an integer label |
+| `--putative-cell-tag TAG` | `run`, `runbd` | Count only reads with value `T`. `runbd` uses `CN`; pass `""` to disable |
 
-## Telemetry
+`inspect --reads N` sets how many reads it samples (default 10000).
 
-The JSONL file records run phases, batch progress, sort progress and resource samples. `resource_budget` events identify the source, reserve and effective capacity for sorting, counting and output. Linux process RSS and high-water RSS are included when available. Telemetry is observational and does not alter molecule classification or output counts.
+## Classification
+
+| Option | Commands | Effect |
+|---|---|---|
+| `-l, --logic NAME` | `run`, `run10x`, `runbd`, `run-dropest` | Classification rules, see below |
+| `-U, --without-umi` | `run` | Count reads instead of molecules |
+| `-u, --umi-extension MODE` | `run` | Extend the UMI with `no` (default), `chr`, `Gene` or `<N>bp`. `--help` also lists `Cluster` and `all`, which are rejected |
+| `-M, --multimap` | `run`, `run10x` | Keep multi-mapping reads. Not recommended |
+| `-c, --onefilepercell` | `run` | Treat each BAM as one cell |
+
+`--logic` takes one of these exact names. Any other value crashes the run.
+
+| Name | Rules |
+|---|---|
+| `Default`, `Permissive10X` | Accept intronic evidence (default) |
+| `Intermediate10X` | Drop singleton molecules in non-validated introns |
+| `ValidatedIntrons10X` | Drop intron-only molecules without a validated intron |
+| `Stricter10X` | As above, and drop singletons in validated introns |
+| `ObservedSpanning10X` | Count intron-only molecules only if they span an exon-intron boundary |
+| `Discordant10X` | Permissive, and can rescue a repeat-masked read on the opposite strand |
+| `SmartSeq2` | Unstranded, no intron validation, adds a `spanning` layer |
+
+## Cells and identifiers
+
+| Option | Commands | Effect |
+|---|---|---|
+| `--min-molecules N` | `run`, `run10x`, `runbd` | Drop cells with N or fewer spliced plus unspliced molecules. Default 80; `0` keeps all |
+| `--no-sample-prefix` | `run`, `run10x`, `runbd` | Cell ID is the barcode alone |
+
+The molecule filter applies only without a whitelist. `run10x` always has one, so `--min-molecules` has no effect there. The number of dropped cells is `output_cells_filtered_low_counts` in the diagnostics report.
+
+Cell IDs are `sampleid:barcode`, or `sampleid_sample:barcode` with `--sample-tag`. If the whitelist carries a GEM-group suffix such as `-1`, the suffix is kept at the end. With `--no-sample-prefix`, export fails if two samples would share an ID.
+
+## Resources and recovery
+
+| Option | Commands | Effect |
+|---|---|---|
+| `--threads N` | `run`, `run10x`, `runbd` | Counting workers, default 1. `run` also accepts `--count-threads` |
+| `--memory SIZE` | `run`, `run10x`, `runbd` | Counting estimate ceiling such as `32G` or `512M`, default 512 MiB. `run` also accepts `--count-memory-mb MIB` |
+| `--cell-batch-size N` | `run` | Raw barcodes per batch, default 100 |
+| `--samtools-threads N` | counting commands except `run-smartseq2` | Sort workers, default 16, capped by available CPUs |
+| `--samtools-memory MIB` | counting commands except `run-smartseq2` | Memory per sort chunk, default 2048 MiB |
+| `--checkpoint-dir DIR` | `run` | New checkpoint path. Default: `<outputfolder>/<sampleid>.counts` |
+| `--resume-from DIR` | `run` | Continue from a checkpoint |
+| `--telemetry-jsonl FILE` | `run` | Append phase, progress and resource events |
+
+The `--samtools-*` names are historical. Sorting is built in and does not call samtools.
+
+### What the memory limit covers
+
+`--memory` caps an estimate of counting data: reads, molecule evidence, dense scratch arrays, cell keys and checkpoint conversion. It is **not** a limit on process memory. Annotation loading and runtime overhead come on top.
+
+Scindere also reads the available memory from Slurm, cgroup v2 or the host, reserves 15% and fits sorting, counting and export into the rest. With no usable source it assumes 512 MiB.
+
+A barcode group is never split between batches. If one group exceeds the limit, the run stops and keeps the committed batches.
+
+Telemetry records `resource_budget` events with the source, reserve and capacity used. It does not change the counts.
+
+## Coming from velocyto
+
+`scindere run` and `run10x` keep velocyto's argument order and most short flags.
+
+| velocyto | Scindere |
+|---|---|
+| `velocyto run`, `run10x` | `scindere run`, `run10x` |
+| `run_smartseq2`, `run_dropest` | `run-smartseq2`, `run-dropest` |
+| `tools dropest_bc_correct` | `dropest-bc-correct`, reads a TSV instead of RDS |
+| `-@, --samtools-threads` | `--samtools-threads` only |
+| Other output files | H5AD only |
+| `-v`, `-vv`, `-vvv` | `-v` only |
+
+- A `cellsorted_` BAM made by velocyto or samtools is not reused. Move it aside.
+- `run10x` does not add Cell Ranger's t-SNE coordinates or clusters to the output.
+- `-s` and `-d` are accepted and do nothing.
