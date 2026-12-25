@@ -17,6 +17,7 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fs::File;
+use std::io::{Read, Write};
 use std::num::NonZero;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -26,14 +27,18 @@ use rayon::slice::ParallelSliceMut;
 
 use noodles_bam as bam;
 use noodles_bgzf as bgzf;
-use noodles_sam::alignment::io::Write as _;
 use noodles_sam::alignment::record::data::field::Tag;
-use noodles_sam::alignment::record_buf::data::field::value::Array;
+#[cfg(test)]
 use noodles_sam::alignment::record_buf::data::field::Value;
+#[cfg(test)]
 use noodles_sam::alignment::RecordBuf;
 
 use crate::constants::BAM_COMPRESSION;
 
+/// Spill runs are deleted after the merge, so trade their size for speed.
+const SPILL_COMPRESSION: u8 = 1;
+/// Upper bound on one record, so a corrupt length cannot drive the allocation.
+const MAX_RECORD_BYTES: usize = 256 << 20;
 const SORT_PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
@@ -87,6 +92,7 @@ enum SortKey {
 /// assumption); a `Character`-typed tag is treated as a one-byte key, and an
 /// integer-typed tag (BD Rhapsody's `CB` cell-label index) uses its decimal
 /// form so numerically equal labels group together.
+#[cfg(test)]
 fn extract_key(record: &RecordBuf, tag: &Tag) -> SortKey {
     use noodles_sam::alignment::record_buf::data::field::value::Value::*;
     match record.data().get(tag) {
@@ -103,54 +109,114 @@ fn extract_key(record: &RecordBuf, tag: &Tag) -> SortKey {
     }
 }
 
-/// Conservative payload estimate for a record and its cached sort key.
-fn record_footprint(record: &RecordBuf, tag: &Tag) -> usize {
-    let name = record.name().map_or(0, |n| n.len());
-    let seq = record.sequence().len();
-    let cigar = record.cigar().as_ref().len().saturating_mul(16);
-    let aux = record.data().iter().fold(0usize, |n, (_, value)| {
-        let payload = match value {
-            Value::String(s) | Value::Hex(s) => s.len(),
-            Value::Array(a) => match a {
-                Array::Int8(v) => v.len(),
-                Array::UInt8(v) => v.len(),
-                Array::Int16(v) => v.len().saturating_mul(2),
-                Array::UInt16(v) => v.len().saturating_mul(2),
-                Array::Int32(v) => v.len().saturating_mul(4),
-                Array::UInt32(v) => v.len().saturating_mul(4),
-                Array::Float(v) => v.len().saturating_mul(4),
-            },
-            _ => 8,
-        };
-        n.saturating_add(payload).saturating_add(32)
-    });
-    let key = match record.data().get(tag) {
-        Some(Value::String(s)) => s.len(),
-        Some(Value::Character(_)) => 1,
-        Some(v) if v.as_int().is_some() => 8,
-        _ => 0,
-    };
-    512usize
-        .saturating_add(name)
-        .saturating_add(seq.saturating_mul(2))
-        .saturating_add(cigar)
-        .saturating_add(aux)
-        .saturating_add(key)
+/// Read the next record's bytes (without `block_size`); `false` at a clean EOF.
+/// Sorting moves records verbatim, so they are never decoded and re-encoded.
+fn read_raw(reader: &mut impl Read, record: &mut Vec<u8>) -> std::io::Result<bool> {
+    let mut prefix = Vec::with_capacity(4);
+    reader.by_ref().take(4).read_to_end(&mut prefix)?;
+    if prefix.is_empty() {
+        return Ok(false);
+    }
+    let prefix: [u8; 4] = prefix.try_into().map_err(|_| invalid_record())?;
+    let length = u32::from_le_bytes(prefix) as usize;
+    if !(32..=MAX_RECORD_BYTES).contains(&length) {
+        return Err(invalid_record());
+    }
+    record.clear();
+    record.reserve_exact(length);
+    reader.by_ref().take(length as u64).read_to_end(record)?;
+    if record.len() != length {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(true)
 }
 
-/// Build a BAM writer whose BGZF stream uses compression level `BAM_COMPRESSION`
-/// (7), matching the old `samtools sort -l 7`, with `workers` threads compressing
+fn invalid_record() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed BAM record")
+}
+
+/// Sort key straight from the record bytes. Keys on the raw tag bytes (no UTF-8
+/// assumption); an `A` tag is a one-byte key, and an integer tag (BD Rhapsody's
+/// `CB` cell-label index) uses its decimal form so equal labels group together.
+fn raw_key(record: &[u8], tag: [u8; 2]) -> std::io::Result<SortKey> {
+    let fixed = record.get(..32).ok_or_else(invalid_record)?;
+    let name = usize::from(fixed[8]);
+    let cigar = usize::from(u16::from_le_bytes([fixed[12], fixed[13]]));
+    let sequence = u32::from_le_bytes([fixed[16], fixed[17], fixed[18], fixed[19]]) as usize;
+    let data_start = 32 + name + 4 * cigar + sequence.div_ceil(2) + sequence;
+    let mut data = record.get(data_start..).ok_or_else(invalid_record)?;
+    while !data.is_empty() {
+        let [a, b, kind, rest @ ..] = data else {
+            return Err(invalid_record());
+        };
+        let size = match kind {
+            b'A' | b'c' | b'C' => 1,
+            b's' | b'S' => 2,
+            b'i' | b'I' | b'f' => 4,
+            b'Z' | b'H' => {
+                1 + rest
+                    .iter()
+                    .position(|&c| c == 0)
+                    .ok_or_else(invalid_record)?
+            }
+            b'B' => {
+                let [subtype, a, b, c, d, ..] = rest else {
+                    return Err(invalid_record());
+                };
+                let width = match subtype {
+                    b'c' | b'C' => 1,
+                    b's' | b'S' => 2,
+                    b'i' | b'I' | b'f' => 4,
+                    _ => return Err(invalid_record()),
+                };
+                5 + width * u32::from_le_bytes([*a, *b, *c, *d]) as usize
+            }
+            _ => return Err(invalid_record()),
+        };
+        let value = rest.get(..size).ok_or_else(invalid_record)?;
+        if [*a, *b] == tag {
+            let decimal = |n: i64| SortKey::Present(n.to_string().into_bytes());
+            let le = |v: &[u8]| v.iter().rev().fold(0i64, |n, &c| n << 8 | i64::from(c));
+            return Ok(match kind {
+                b'Z' | b'H' => SortKey::Present(value[..size - 1].to_vec()),
+                b'A' => SortKey::Present(value.to_vec()),
+                b'C' | b'S' | b'I' => decimal(le(value)),
+                b'c' => decimal(i64::from(le(value) as i8)),
+                b's' => decimal(i64::from(le(value) as i16)),
+                b'i' => decimal(i64::from(le(value) as i32)),
+                _ => SortKey::Missing,
+            });
+        }
+        data = &rest[size..];
+    }
+    Ok(SortKey::Missing)
+}
+
+/// Sort one in-memory chunk; equal keys keep input order.
+fn sort_chunk(pool: &rayon::ThreadPool, chunk: &mut [(SortKey, Vec<u8>)]) {
+    pool.install(|| chunk.par_sort_by(|a, b| a.0.cmp(&b.0)));
+}
+
+/// Append records verbatim to a BAM whose header is already written.
+fn write_raw(writer: &mut impl Write, record: &[u8]) -> std::io::Result<()> {
+    writer.write_all(&(record.len() as u32).to_le_bytes())?;
+    writer.write_all(record)
+}
+
+/// Build a BAM writer with the given BGZF compression level (spill runs use
+/// `SPILL_COMPRESSION`, the published BAM `BAM_COMPRESSION`), with `workers` threads compressing
 /// blocks in parallel (mirrors samtools `-@`). The noodles BAM writer builder
 /// cannot set the level directly, so we wrap a pre-configured multithreaded BGZF
 /// writer; `bam::io::Writer` accepts any `Write`, and `MultithreadedWriter` is one.
 /// Finalize with [`finish_bam`] (not `try_finish`, which only exists on the
 /// single-threaded BGZF writer).
-fn level7_bam_writer<W: std::io::Write + Send + 'static>(
+fn bam_writer<W: std::io::Write + Send + 'static>(
     w: W,
     workers: usize,
+    level: u8,
 ) -> bam::io::Writer<bgzf::io::MultithreadedWriter<W>> {
-    let level = bgzf::io::writer::CompressionLevel::new(BAM_COMPRESSION as u8)
-        .expect("BAM_COMPRESSION must be a valid BGZF compression level");
+    let level =
+        bgzf::io::writer::CompressionLevel::new(level).expect("valid BGZF compression level");
     let workers = NonZero::new(workers.max(1)).expect("workers floored at 1");
     let inner = bgzf::io::multithreaded_writer::Builder::default()
         .set_compression_level(level)
@@ -168,12 +234,12 @@ fn finish_bam<W: std::io::Write + Send + 'static>(
 }
 
 /// A heap entry for the k-way merge. Ordered by `(key, source)` only — the
-/// `record` payload is ignored for ordering (and `RecordBuf` is not `Ord`). The
+/// `record` payload is ignored for ordering. The
 /// `source` tiebreaker keeps the merge total-ordered and deterministic.
 struct HeapEntry {
     key: SortKey,
     source: usize,
-    record: RecordBuf,
+    record: Vec<u8>,
 }
 
 impl PartialEq for HeapEntry {
@@ -245,7 +311,7 @@ fn sort_bam_by_tag_with_spill_dir(
         "BAM sort tag must be exactly two bytes, got {tag:?}"
     );
     let tag_bytes = tag.as_bytes();
-    let tag = Tag::from([tag_bytes[0], tag_bytes[1]]);
+    let tag = [tag_bytes[0], tag_bytes[1]];
 
     // Always admit at least one record per chunk before checking the budget, so
     // a budget smaller than a single record still makes progress (many tiny
@@ -265,8 +331,8 @@ fn sort_bam_by_tag_with_spill_dir(
         .context("building rayon thread pool for BAM sort")?;
 
     // ── Spill phase ───────────────────────────────────────────────────────────
-    let mut record = RecordBuf::default();
-    let mut chunk: Vec<RecordBuf> = Vec::new();
+    let mut record = Vec::new();
+    let mut chunk: Vec<(SortKey, Vec<u8>)> = Vec::new();
     let mut spilled: Vec<std::path::PathBuf> = Vec::new();
     let mut eof = false;
     let started = Instant::now();
@@ -277,20 +343,22 @@ fn sort_bam_by_tag_with_spill_dir(
         chunk.clear();
         let mut chunk_bytes: usize = 0;
         loop {
-            let n = reader
-                .read_record_buf(&header, &mut record)
-                .with_context(|| format!("reading record from {}", input.display()))?;
-            if n == 0 {
+            if !read_raw(reader.get_mut(), &mut record)
+                .with_context(|| format!("reading record from {}", input.display()))?
+            {
                 eof = true;
                 break;
             }
             progress.input_records_read += 1;
             progress.decoded_bam_record_bytes = progress
                 .decoded_bam_record_bytes
-                .saturating_add(n as u64 + 4);
-            chunk_bytes = chunk_bytes.saturating_add(record_footprint(&record, &tag));
+                .saturating_add(record.len() as u64 + 4);
+            let key = raw_key(&record, tag)
+                .with_context(|| format!("reading record from {}", input.display()))?;
+            // record, key and their two Vec headers plus allocator slack
+            chunk_bytes = chunk_bytes.saturating_add(record.len() + 128);
             progress.active_chunk_estimated_bytes = chunk_bytes as u64;
-            chunk.push(std::mem::take(&mut record));
+            chunk.push((key, std::mem::take(&mut record)));
             if last_progress.elapsed() >= SORT_PROGRESS_INTERVAL {
                 progress.stage_elapsed_seconds = started.elapsed().as_secs_f64();
                 on_progress(progress.clone());
@@ -304,18 +372,17 @@ fn sort_bam_by_tag_with_spill_dir(
         // Fast path: the entire input fit one in-memory chunk. Sort and stream
         // straight to the output — no temp files, no merge.
         if spilled.is_empty() && eof {
-            pool.install(|| chunk.par_sort_by_cached_key(|r| extract_key(r, &tag)));
-            let mut writer = level7_bam_writer(
+            sort_chunk(&pool, &mut chunk);
+            let mut writer = bam_writer(
                 File::create(output).with_context(|| format!("creating {}", output.display()))?,
                 threads,
+                BAM_COMPRESSION as u8,
             );
             writer
                 .write_header(&header)
                 .with_context(|| "writing BAM header")?;
-            for r in &chunk {
-                writer
-                    .write_alignment_record(&header, r)
-                    .with_context(|| "writing BAM record")?;
+            for (_, r) in &chunk {
+                write_raw(writer.get_mut(), r).with_context(|| "writing BAM record")?;
             }
             finish_bam(writer).with_context(|| "finalizing BAM")?;
             progress.stage = "sort_data_complete";
@@ -328,22 +395,21 @@ fn sort_bam_by_tag_with_spill_dir(
 
         // Otherwise spill this chunk (skip an empty trailing chunk at EOF).
         if !chunk.is_empty() {
-            pool.install(|| chunk.par_sort_by_cached_key(|r| extract_key(r, &tag)));
+            sort_chunk(&pool, &mut chunk);
             std::fs::create_dir_all(spill_dir)
                 .with_context(|| format!("creating spill directory {}", spill_dir.display()))?;
             let path = spill_dir.join(format!("chunk_{}.bam", spilled.len()));
-            let mut writer = level7_bam_writer(
+            let mut writer = bam_writer(
                 File::create(&path)
                     .with_context(|| format!("creating spill chunk {}", path.display()))?,
                 threads,
+                SPILL_COMPRESSION,
             );
             writer
                 .write_header(&header)
                 .with_context(|| "writing spill chunk header")?;
-            for r in &chunk {
-                writer
-                    .write_alignment_record(&header, r)
-                    .with_context(|| "writing spill chunk record")?;
+            for (_, r) in &chunk {
+                write_raw(writer.get_mut(), r).with_context(|| "writing spill chunk record")?;
             }
             finish_bam(writer).with_context(|| "finalizing spill chunk")?;
             File::open(&path)?.sync_all()?;
@@ -385,8 +451,9 @@ fn sort_bam_by_tag_with_spill_dir(
                 runs,
                 &path,
                 &header,
-                &tag,
+                tag,
                 threads,
+                SPILL_COMPRESSION,
                 &mut |records, bytes| {
                     progress.output_records_written = records;
                     progress.output_bytes = bytes;
@@ -420,8 +487,9 @@ fn sort_bam_by_tag_with_spill_dir(
         &spilled,
         output,
         &header,
-        &tag,
+        tag,
         threads,
+        BAM_COMPRESSION as u8,
         &mut |records, bytes| {
             progress.output_records_written = records;
             progress.output_bytes = bytes;
@@ -441,8 +509,9 @@ fn merge_runs(
     spilled: &[std::path::PathBuf],
     output: &Path,
     header: &noodles_sam::Header,
-    tag: &Tag,
+    tag: [u8; 2],
     threads: usize,
+    level: u8,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> anyhow::Result<u64> {
     // ── Merge phase (k-way, min-heap) ──────────────────────────────────────────
@@ -460,24 +529,21 @@ fn merge_runs(
     }
 
     let mut heap: BinaryHeap<Reverse<HeapEntry>> = BinaryHeap::new();
-    let mut rec = RecordBuf::default();
+    let mut rec = Vec::new();
     for (i, r) in readers.iter_mut().enumerate() {
-        let n = r
-            .read_record_buf(&header, &mut rec)
-            .with_context(|| "priming merge heap")?;
-        if n != 0 {
-            let key = extract_key(&rec, &tag);
+        if read_raw(r.get_mut(), &mut rec).with_context(|| "priming merge heap")? {
             heap.push(Reverse(HeapEntry {
-                key,
+                key: raw_key(&rec, tag)?,
                 source: i,
                 record: std::mem::take(&mut rec),
             }));
         }
     }
 
-    let mut writer = level7_bam_writer(
+    let mut writer = bam_writer(
         File::create(output).with_context(|| format!("creating {}", output.display()))?,
         threads,
+        level,
     );
     writer
         .write_header(&header)
@@ -485,9 +551,7 @@ fn merge_runs(
     let mut records_written = 0;
     let mut last_progress = Instant::now();
     while let Some(Reverse(entry)) = heap.pop() {
-        writer
-            .write_alignment_record(&header, &entry.record)
-            .with_context(|| "writing merged BAM record")?;
+        write_raw(writer.get_mut(), &entry.record).with_context(|| "writing merged BAM record")?;
         records_written += 1;
         if last_progress.elapsed() >= SORT_PROGRESS_INTERVAL {
             let output_bytes = std::fs::metadata(output)
@@ -497,13 +561,10 @@ fn merge_runs(
             last_progress = Instant::now();
         }
         let i = entry.source;
-        let n = readers[i]
-            .read_record_buf(&header, &mut rec)
-            .with_context(|| "advancing merge reader")?;
-        if n != 0 {
-            let key = extract_key(&rec, &tag);
+        rec = entry.record;
+        if read_raw(readers[i].get_mut(), &mut rec).with_context(|| "advancing merge reader")? {
             heap.push(Reverse(HeapEntry {
-                key,
+                key: raw_key(&rec, tag)?,
                 source: i,
                 record: std::mem::take(&mut rec),
             }));
@@ -804,6 +865,7 @@ fn cleanup_owned_sort_work(
 mod tests {
     use super::*;
     use noodles_sam as sam;
+    use noodles_sam::alignment::io::Write as _;
 
     #[test]
     fn failed_merge_cleans_spill_files() {
@@ -885,25 +947,21 @@ mod tests {
     }
 
     #[test]
-    fn sort_budget_estimate_includes_cigar_and_aux_payloads() {
-        use noodles_sam::alignment::record::cigar::{op::Kind, Op};
+    fn raw_key_reads_every_tag_type_and_rejects_truncation() {
+        let mut record = vec![0u8; 32];
+        record[8] = 2; // name "r\0", no CIGAR, no sequence
+        record.extend(b"r\0");
+        record.extend(b"ABBs\x02\0\0\0\x01\0\x02\0NMi\xfb\xff\xff\xff");
+        let key = |r: &[u8], t: &[u8; 2]| raw_key(r, *t).unwrap();
+        assert_eq!(key(&record, b"NM"), SortKey::Present(b"-5".to_vec()));
+        assert_eq!(key(&record, b"CB"), SortKey::Missing);
+        record.extend(b"CBZACGT\0");
+        assert_eq!(key(&record, b"CB"), SortKey::Present(b"ACGT".to_vec()));
+        assert!(raw_key(&record[..record.len() - 1], *b"CB").is_err());
+        assert!(raw_key(&record[..20], *b"CB").is_err());
 
-        let tag = cb_tag();
-        let mut small = RecordBuf::default();
-        small.data_mut().insert(tag, Value::String("CB".into()));
-        small.cigar_mut().as_mut().push(Op::new(Kind::Match, 10));
-
-        let mut large = RecordBuf::default();
-        large
-            .data_mut()
-            .insert(tag, Value::String("C".repeat(4096).into()));
-        large.cigar_mut().as_mut().extend([
-            Op::new(Kind::Match, 10),
-            Op::new(Kind::Skip, 20),
-            Op::new(Kind::Match, 10),
-        ]);
-
-        assert!(record_footprint(&large, &tag) >= record_footprint(&small, &tag) + 4096);
+        let mut truncated: &[u8] = b"\x40\0\0\0short";
+        assert!(read_raw(&mut truncated, &mut Vec::new()).is_err());
     }
 
     #[test]
@@ -955,7 +1013,7 @@ mod tests {
     /// of `None` writes a record with no CB tag.
     fn write_bam(path: &Path, records: &[(&str, Option<&str>)]) {
         let header = sam::Header::default();
-        let mut writer = level7_bam_writer(File::create(path).unwrap(), 1);
+        let mut writer = bam_writer(File::create(path).unwrap(), 1, SPILL_COMPRESSION);
         writer.write_header(&header).unwrap();
         let tag = cb_tag();
         for (name, cb) in records {

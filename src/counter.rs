@@ -3,6 +3,8 @@
 
 use anyhow::Context;
 use log::{debug, warn};
+#[cfg(feature = "bam")]
+use ndarray::ShapeBuilder;
 use rand::Rng;
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1158,9 +1160,7 @@ impl ExInCounter {
         let mut currchrom = String::new();
         let mut set_chromosomes_seen: HashSet<String> = HashSet::new();
 
-        let mut reader = std::fs::File::open(bamfile)
-            .map(bam::io::Reader::new)
-            .map_err(|e| anyhow::anyhow!("Cannot open BAM {bamfile}: {e}"))?;
+        let mut reader = open_bam_threaded(bamfile)?;
         let header = reader
             .read_header()
             .map_err(|e| anyhow::anyhow!("Cannot read BAM header {bamfile}: {e}"))?;
@@ -1604,9 +1604,7 @@ impl ExInCounter {
         let mut completed_cells = 0u64;
         let count_started = Instant::now();
 
-        let mut reader = std::fs::File::open(bamfile)
-            .map(bam::io::Reader::new)
-            .map_err(|e| anyhow::anyhow!("Cannot open BAM {bamfile}: {e}"))?;
+        let mut reader = open_bam_threaded(bamfile)?;
         let header = reader
             .read_header()
             .map_err(|e| anyhow::anyhow!("Cannot read BAM header {bamfile}: {e}"))?;
@@ -1616,9 +1614,10 @@ impl ExInCounter {
         let mut next_record_offset = 0u64;
         let mut exhausted = false;
         if start_offset != 0 {
-            reader
-                .get_mut()
-                .seek(noodles_bgzf::VirtualPosition::from(start_offset))?;
+            noodles_bgzf::io::Seek::seek_to_virtual_position(
+                reader.get_mut(),
+                noodles_bgzf::VirtualPosition::from(start_offset),
+            )?;
         }
 
         loop {
@@ -2581,7 +2580,8 @@ impl ExInCounter {
         cursors: &mut IndexCursors<'a>,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
-        reads_to_count.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        reads_to_count
+            .sort_by(|a, b| (&a.chrom, a.start(), a.end()).cmp(&(&b.chrom, b.start(), b.end())));
         let mut repeats_reads_count = 0usize;
         let mut no_key_count = 0usize;
         let mut no_overlap_count = 0usize;
@@ -2649,7 +2649,8 @@ impl ExInCounter {
         cursors: &mut IndexCursors<'a>,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
-        reads_to_count.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        reads_to_count
+            .sort_by(|a, b| (&a.chrom, a.start(), a.end()).cmp(&(&b.chrom, b.start(), b.end())));
         let mut repeats_reads_count = 0usize;
         for r in reads_to_count.iter() {
             let sample = if r.sample.is_empty() {
@@ -2711,7 +2712,8 @@ impl ExInCounter {
         cursors: &mut IndexCursors<'a>,
     ) -> anyhow::Result<(HashMap<String, ndarray::Array2<u32>>, Vec<String>)> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
-        reads_to_count.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        reads_to_count
+            .sort_by(|a, b| (&a.chrom, a.start(), a.end()).cmp(&(&b.chrom, b.start(), b.end())));
         let mut repeats_reads_count = 0usize;
         for r in reads_to_count.iter() {
             let sample = if r.sample.is_empty() {
@@ -2785,7 +2787,8 @@ impl ExInCounter {
         for layer_name in self.logic.layers() {
             dict_layers_columns.insert(
                 layer_name.to_string(),
-                ndarray::Array2::zeros((n_genes, n_cells)),
+                // column-major: consumers walk one cell (column) at a time
+                ndarray::Array2::zeros((n_genes, n_cells).f()),
             );
         }
         let bc2idx: HashMap<String, usize> = cell_order
@@ -2870,6 +2873,23 @@ impl ExInCounter {
 }
 
 // ─── Utility functions ────────────────────────────────────────────────────────
+
+/// BAM reader that inflates BGZF blocks on worker threads, off the parsing thread.
+#[cfg(feature = "bam")]
+fn open_bam_threaded(
+    path: &str,
+) -> anyhow::Result<bam::io::Reader<noodles_bgzf::io::MultithreadedReader<std::fs::File>>> {
+    let file =
+        std::fs::File::open(path).map_err(|e| anyhow::anyhow!("Cannot open BAM {path}: {e}"))?;
+    // shortcut: at most 4 inflate workers, tie to a CLI limit if oversubscription matters
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    Ok(bam::io::Reader::from(
+        noodles_bgzf::io::MultithreadedReader::with_worker_count(
+            std::num::NonZero::new(workers).context("no inflate workers")?,
+            file,
+        ),
+    ))
+}
 
 /// Chromosome name shared by BAM, GTF and mask lookups: `chr` is dropped, `chrM`
 /// becomes `MT` and a UCSC scaffold keeps its accession.
