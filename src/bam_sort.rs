@@ -596,10 +596,12 @@ pub(crate) fn prepare_sorted_bam_with_progress(
             return Ok(());
         }
 
-        let state: SortState = read_json_bounded(&state_path).with_context(|| format!(
-            "Unverified sorted BAM {}; retained unchanged. Move it aside before sorting, or resume from an existing counting checkpoint using write-output",
-            output.display()
-        ))?;
+        let state: SortState = read_json_bounded(&state_path).with_context(|| {
+            format!(
+                "Unverified sorted BAM {}; retained unchanged. Move it aside and rerun",
+                output.display()
+            )
+        })?;
         anyhow::ensure!(
             state.version == 1
                 && state.input == input_identity

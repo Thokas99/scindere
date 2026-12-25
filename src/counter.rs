@@ -674,9 +674,9 @@ impl ExInCounter {
             .map_err(|e| anyhow::anyhow!("Cannot open GTF {gtf_file}: {e}"))?;
         let mut gtf_lines: Vec<String> = std::io::BufReader::new(f)
             .lines()
-            .filter_map(|l| l.ok())
-            .filter(|l| !l.starts_with('#'))
-            .collect();
+            .collect::<std::io::Result<_>>()
+            .with_context(|| format!("Reading GTF {gtf_file}; if it is compressed, gunzip it"))?;
+        gtf_lines.retain(|l| !l.starts_with('#'));
 
         // Schwartzian transform — same rationale as in read_transcriptmodels.
         let sort_keys: Vec<(String, bool, i64)> = gtf_lines
@@ -918,16 +918,15 @@ impl ExInCounter {
         // Read only exon lines up front: the main loop only uses feature_type == "exon".
         // Filtering during collection avoids allocating ~3× as many Strings for CDS/UTR/gene lines.
         // 1 MB read buffer reduces syscall overhead for large GTFs.
-        let raw_lines: Vec<String> = std::io::BufReader::with_capacity(1 << 20, f)
-            .lines()
-            .filter_map(|l| l.ok())
-            .filter(|l| {
-                if l.starts_with('#') {
-                    return false;
-                }
-                l.splitn(4, '\t').nth(2).map_or(false, |f| f == "exon")
-            })
-            .collect();
+        let mut raw_lines = Vec::new();
+        for line in std::io::BufReader::with_capacity(1 << 20, f).lines() {
+            let line = line.with_context(|| {
+                format!("Reading GTF {gtf_file}; if it is compressed, gunzip it")
+            })?;
+            if !line.starts_with('#') && line.splitn(4, '\t').nth(2) == Some("exon") {
+                raw_lines.push(line);
+            }
+        }
 
         let raw_lines = self.peek_and_correct(raw_lines);
 
@@ -1069,6 +1068,10 @@ impl ExInCounter {
             self.annotations_by_chrm_strand.insert(cs.clone(), features);
             debug!("Done with {cs} [line {}]", nth_line.saturating_sub(1));
         }
+        anyhow::ensure!(
+            !self.geneid2ix.is_empty(),
+            "no exon records in GTF {gtf_file}; if it is compressed, gunzip it"
+        );
 
         debug!(
             "Fixing corner cases of transcript models containing intron longer than {}Kbp",
@@ -2818,7 +2821,7 @@ impl ExInCounter {
             if let Some(&bcidx) = bc2idx.get(bc) {
                 let molitem = molitem.materialize();
                 let mut observed = None;
-                let rcode = self.logic.count_with_diagnostics(
+                self.logic.count_with_diagnostics(
                     &molitem,
                     bcidx,
                     &mut dict_layers_columns,
@@ -2835,11 +2838,11 @@ impl ExInCounter {
                         .unwrap_or(ClassificationOutcome::Unobserved),
                     None => ClassificationOutcome::Unobserved,
                 };
-                diagnostics.classification(Some(sample), outcome)?;
-                match rcode {
-                    Some(0) => ok += 1,
-                    _ => failures += 1,
+                match outcome {
+                    ClassificationOutcome::Rejected(_) => failures += 1,
+                    _ => ok += 1,
                 }
+                diagnostics.classification(Some(sample), outcome)?;
             } else {
                 skipped_bc += 1;
                 diagnostics.classification(

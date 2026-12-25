@@ -81,14 +81,7 @@ impl ResourceBudget {
         let current_by_path: HashMap<PathBuf, u64> = self
             .cgroup_paths
             .iter()
-            .filter_map(|path| {
-                fs::read_to_string(path.join("memory.current"))
-                    .ok()?
-                    .trim()
-                    .parse::<u64>()
-                    .ok()
-                    .map(|bytes| (path.clone(), bytes))
-            })
+            .filter_map(|path| cgroup_usage_bytes(path).map(|bytes| (path.clone(), bytes)))
             .collect();
         let cgroup_current = self
             .cgroup_paths
@@ -181,6 +174,20 @@ fn slurm_limit_bytes(
 ) -> Option<u64> {
     slurm_limit_candidate(per_node_mb, per_cpu_mb, cpus_per_task, cpus_on_node)
         .map(|candidate| candidate.ceiling_bytes)
+}
+
+/// Memory charged to a cgroup, less the inactive file cache the kernel reclaims
+/// under pressure; large BAM reads and writes would otherwise fill the limit.
+fn cgroup_usage_bytes(path: &Path) -> Option<u64> {
+    let current = parse_u64(&fs::read_to_string(path.join("memory.current")).ok()?)?;
+    let inactive_file = fs::read_to_string(path.join("memory.stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.lines()
+                .find_map(|line| line.strip_prefix("inactive_file "))
+                .and_then(parse_u64)
+        });
+    Some(current.saturating_sub(inactive_file.unwrap_or(0)))
 }
 
 fn cgroup_limit_bytes(max: Option<&str>, high: Option<&str>) -> Option<u64> {
@@ -323,6 +330,19 @@ fn read_mem_available_bytes() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reclaimable_file_cache_is_not_counted_as_used_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("memory.current"), "1000\n").unwrap();
+        assert_eq!(cgroup_usage_bytes(dir.path()), Some(1000));
+        std::fs::write(
+            dir.path().join("memory.stat"),
+            "anon 100\nactive_file 50\ninactive_file 850\n",
+        )
+        .unwrap();
+        assert_eq!(cgroup_usage_bytes(dir.path()), Some(150));
+    }
 
     #[test]
     fn slurm_per_node_memory_takes_precedence() {

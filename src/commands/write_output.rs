@@ -82,6 +82,11 @@ fn write_diagnostics_report(path: &Path, report: &serde_json::Value) -> Result<(
     file.write_all(b"\n")?;
     file.sync_all()?;
     std::fs::rename(&partial, path)?;
-    std::fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
+    std::fs::File::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?
+    .sync_all()?;
     Ok(())
 }

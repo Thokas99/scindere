@@ -25,7 +25,7 @@ These counts are the input to RNA velocity analysis. Scindere does not infer vel
 
 ![BAM, GTF and barcode inputs are grouped by barcode, classified, counted in bounded batches with sparse checkpoints, then written as H5AD count layers.](assets/quantification-workflow.svg)
 
-Each finished batch is saved to a checkpoint. An interrupted `run` can resume, and a finished run can be exported again without the BAM.
+Each finished batch is saved to a checkpoint. An interrupted run can resume, and a finished run can be exported again without the BAM.
 
 ## What you get
 

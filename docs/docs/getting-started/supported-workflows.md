@@ -27,7 +27,7 @@ For a BAM that holds several samples, add `--sample-tag` with the tag that names
 
 !!! warning "Merge lanes of one library before counting"
 
-    `run` accepts several BAM files but counts each one separately. A barcode present in two files becomes two rows with the same cell ID. Merge them first:
+    `run` refuses several BAM files unless `-c` says each is one cell, and with `-c` their file names must differ. Merge lanes first:
 
     ```sh
     samtools merge sample.bam lane1.bam lane2.bam
@@ -52,7 +52,7 @@ It counts the cells in that barcode list, using the `CB` and `UB` tags. Output g
 scindere run10x sample/ genes.gtf --output results/sample.h5ad
 ```
 
-`run10x` stops if the output file already exists. It has no `--resume-from`. See [interrupted runs](../user-guide/troubleshooting.md#creating-checkpoint-choose-a-new-path).
+`run10x` stops if the output file already exists. Resume an interrupted run with `--resume-from`. See [interrupted runs](../user-guide/troubleshooting.md#creating-checkpoint-choose-a-new-path).
 
 ## BD Rhapsody WTA
 
@@ -69,7 +69,7 @@ The GTF can be positional or given with `--gtf`. `runbd` applies these conventio
 - `MA` (RSEC-adjusted) is the molecular identifier. The raw `MR` tag is never used.
 - only reads with `CN:Z:T` (putative cells) are counted
 
-It reads the whitelist from `[sample]_RSEC_MolsPerCell_MEX.zip` beside the BAM, if present, and writes the extracted list there as `[sample]_RSEC_MolsPerCell_MEX.barcodes.tsv`. Override it with `--bcfile`. Without any whitelist, the [molecule filter](../user-guide/configuration.md#cells-and-identifiers) applies. `--min-molecules 0` keeps every cell.
+It reads the whitelist from `[sample]_RSEC_MolsPerCell_MEX.zip` beside the BAM, if present, and writes the extracted list there as `[sample]_RSEC_MolsPerCell_MEX.barcodes.tsv`. Override it with `--bcfile`. An archive that cannot be read, or a list that cannot be written, stops the run. Without any whitelist, the [molecule filter](../user-guide/configuration.md#cells-and-identifiers) applies. `--min-molecules 0` keeps every cell.
 
 Add `--sample-tag ST` only for a multiplexed BAM. Single-sample Bioproduct BAMs have no `ST` tag.
 

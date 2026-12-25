@@ -100,11 +100,18 @@ fn h5ad_is_the_only_output() {
 }
 
 #[cfg(feature = "bam")]
-#[test]
-fn runbd_accepts_bare_bam_paths_in_the_working_directory() {
+// The second exon exists because the last feature of a strand is never matched.
+const GTF: &str = concat!(
+    "chr1\ttest\texon\t100\t199\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; exon_number \"1\";\n",
+    "chr1\ttest\texon\t300\t399\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; exon_number \"2\";\n",
+);
+
+/// Writes `name` as a BAM of BD-style exon reads, one per cell label 1 and 2,
+/// plus `genes.gtf`.
+#[cfg(feature = "bam")]
+fn write_inputs(dir: &std::path::Path, name: &str) {
     use noodles_sam::alignment::io::Write;
 
-    let dir = tempfile::tempdir().unwrap();
     let sam = concat!(
         "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:1000\n",
         "later\t0\tchr1\t150\t255\t20M\t*\t0\t0\t*\t*\tCB:i:2\tMA:Z:AAAA\tCN:Z:T\tNH:i:1\n",
@@ -112,9 +119,7 @@ fn runbd_accepts_bare_bam_paths_in_the_working_directory() {
     );
     let mut reader = noodles_sam::io::Reader::new(sam.as_bytes());
     let header = reader.read_header().unwrap();
-    let mut writer = noodles_bam::io::Writer::new(
-        std::fs::File::create(dir.path().join("sample_Bioproduct.bam")).unwrap(),
-    );
+    let mut writer = noodles_bam::io::Writer::new(std::fs::File::create(dir.join(name)).unwrap());
     writer.write_header(&header).unwrap();
     for record in reader.record_bufs(&header) {
         writer
@@ -122,39 +127,308 @@ fn runbd_accepts_bare_bam_paths_in_the_working_directory() {
             .unwrap();
     }
     writer.try_finish().unwrap();
-    drop(writer);
-    std::fs::write(
-        dir.path().join("genes.gtf"),
-        "chr1\ttest\texon\t100\t199\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"Gene1\"; exon_number \"1\";\n",
-    )
-    .unwrap();
+    std::fs::write(dir.join("genes.gtf"), GTF).unwrap();
+}
 
-    let args = [
-        "runbd",
-        "sample_Bioproduct.bam",
-        "--gtf",
-        "genes.gtf",
-        "--min-molecules",
-        "0",
-    ];
+/// A BD MEX archive holding only the stored `barcodes.tsv` local entry.
+#[cfg(feature = "bam")]
+fn write_mex_zip(dir: &std::path::Path, barcodes: &str) {
+    let mut zip = b"PK\x03\x04".to_vec();
+    zip.resize(18, 0);
+    zip.extend((barcodes.len() as u32).to_le_bytes());
+    zip.extend((barcodes.len() as u32).to_le_bytes());
+    zip.extend(12u16.to_le_bytes());
+    zip.extend(0u16.to_le_bytes());
+    zip.extend(b"barcodes.tsv");
+    zip.extend(barcodes.bytes());
+    std::fs::write(dir.join("sample_RSEC_MolsPerCell_MEX.zip"), zip).unwrap();
+}
+
+#[cfg(feature = "bam")]
+fn scindere(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_scindere"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[cfg(feature = "bam")]
+fn succeeds(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = scindere(dir, args);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{args:?}: {stderr}");
+    stderr
+}
+
+#[cfg(feature = "bam")]
+fn fails(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = scindere(dir, args);
+    assert!(!output.status.success(), "{args:?} succeeded");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[cfg(feature = "bam")]
+fn cells(h5ad: std::path::PathBuf) -> usize {
+    let file = hdf5::File::open(h5ad).unwrap();
+    file.group("obs").unwrap().dataset("_index").unwrap().size()
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn runbd_accepts_bare_bam_paths_in_the_working_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    write_inputs(dir.path(), "sample_Bioproduct.bam");
     for name in ["first.h5ad", "second.h5ad"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_scindere"))
-            .current_dir(dir.path())
-            .args(args)
-            .args(["--output", name])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{name}: {}",
-            String::from_utf8_lossy(&output.stderr)
+        succeeds(
+            dir.path(),
+            &[
+                "runbd",
+                "sample_Bioproduct.bam",
+                "--gtf",
+                "genes.gtf",
+                "--min-molecules",
+                "0",
+                "--output",
+                name,
+            ],
         );
-        let h5ad = hdf5::File::open(dir.path().join(name)).unwrap();
-        assert_eq!(
-            h5ad.group("obs").unwrap().dataset("_index").unwrap().size(),
-            2
-        );
+        assert_eq!(cells(dir.path().join(name)), 2);
     }
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn a_gtf_that_yields_no_genes_is_an_error() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_inputs(dir.path(), "a.bam");
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(GTF.as_bytes()).unwrap();
+    std::fs::write(dir.path().join("genes.gtf.gz"), gz.finish().unwrap()).unwrap();
+    std::fs::write(dir.path().join("wrong.gtf"), "not a gtf\n").unwrap();
+    for gtf in ["genes.gtf.gz", "wrong.gtf"] {
+        let stderr = fails(
+            dir.path(),
+            &["run", "a.bam", gtf, "--ub-tag", "MA", "-e", gtf],
+        );
+        assert!(stderr.contains("gunzip"), "{gtf}: {stderr}");
+    }
+    let stderr = fails(
+        dir.path(),
+        &[
+            "run",
+            "a.bam",
+            "genes.gtf",
+            "--ub-tag",
+            "MA",
+            "-m",
+            "genes.gtf.gz",
+        ],
+    );
+    assert!(stderr.contains("gunzip"), "mask: {stderr}");
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn runbd_finds_the_whitelist_beside_a_bare_bam_name() {
+    let dir = tempfile::tempdir().unwrap();
+    write_inputs(dir.path(), "sample_Bioproduct.bam");
+    write_mex_zip(dir.path(), "1\n");
+    for bam in ["sample_Bioproduct.bam", "./sample_Bioproduct.bam"] {
+        succeeds(
+            dir.path(),
+            &["runbd", bam, "genes.gtf", "--output", "out.h5ad"],
+        );
+        assert_eq!(cells(dir.path().join("out.h5ad")), 1, "{bam}");
+        std::fs::remove_file(dir.path().join("out.h5ad")).unwrap();
+        std::fs::remove_dir_all(dir.path().join("out.counts")).unwrap();
+    }
+    std::fs::write(dir.path().join("sample_RSEC_MolsPerCell_MEX.zip"), "junk").unwrap();
+    let stderr = fails(dir.path(), &["runbd", "sample_Bioproduct.bam", "genes.gtf"]);
+    assert!(stderr.contains("MEX.zip"), "{stderr}");
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn run10x_and_runbd_resume_from_their_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    write_inputs(dir.path(), "sample_Bioproduct.bam");
+    write_mex_zip(dir.path(), "1\n");
+    let outs = dir.path().join("cr/outs");
+    std::fs::create_dir_all(outs.join("filtered_gene_bc_matrices/g")).unwrap();
+    std::fs::write(outs.join("filtered_gene_bc_matrices/g/barcodes.tsv"), "1\n").unwrap();
+    write_inputs(&outs, "possorted_genome_bam.bam");
+    let xf = |command: &str| -> Vec<String> {
+        match command {
+            "runbd" => vec!["runbd".into(), "sample_Bioproduct.bam".into()],
+            _ => vec!["run10x".into(), "cr".into()],
+        }
+    };
+    for command in ["runbd", "run10x"] {
+        let mut args = xf(command);
+        args.extend(["genes.gtf", "--output"].map(String::from));
+        args.push(format!("{command}.h5ad"));
+        if command == "run10x" {
+            // The fixture carries BD-style integer barcodes and `MA` UMIs.
+            args.extend(["--cb-tag", "CB", "--ub-tag", "MA"].map(String::from));
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        succeeds(dir.path(), &args);
+        std::fs::remove_file(dir.path().join(format!("{command}.h5ad"))).unwrap();
+        let checkpoint = format!("{command}.counts");
+        let telemetry = format!("{command}.jsonl");
+        let mut resume = args.clone();
+        resume.extend([
+            "--resume-from",
+            &checkpoint,
+            "--telemetry-jsonl",
+            &telemetry,
+        ]);
+        succeeds(dir.path(), &resume);
+        assert!(dir.path().join(format!("{command}.h5ad")).exists());
+        assert!(dir.path().join(&telemetry).exists(), "{command}");
+    }
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn several_bams_that_would_share_cell_ids_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("other")).unwrap();
+    for name in ["a.bam", "b.bam", "other/a.bam"] {
+        write_inputs(dir.path(), name);
+    }
+    let stderr = fails(
+        dir.path(),
+        &["run", "a.bam", "b.bam", "genes.gtf", "--ub-tag", "MA"],
+    );
+    assert!(stderr.contains("samtools merge"), "{stderr}");
+    let stderr = fails(
+        dir.path(),
+        &[
+            "run",
+            "-c",
+            "a.bam",
+            "other/a.bam",
+            "genes.gtf",
+            "--ub-tag",
+            "MA",
+        ],
+    );
+    assert!(stderr.contains("same file name"), "{stderr}");
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn write_output_accepts_a_bare_checkpoint_name() {
+    let dir = tempfile::tempdir().unwrap();
+    write_inputs(dir.path(), "a.bam");
+    succeeds(
+        dir.path(),
+        &[
+            "run",
+            "a.bam",
+            "genes.gtf",
+            "--ub-tag",
+            "MA",
+            "--output",
+            "s.h5ad",
+        ],
+    );
+    succeeds(dir.path(), &["write-output", "s.counts"]);
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn options_without_effect_are_rejected_and_output_names_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for command in ["run", "run10x"] {
+        for flag in ["--metadatatable", "--dump"] {
+            let stderr = fails(dir.path(), &[command, "x", "g.gtf", flag, "1"]);
+            assert!(stderr.contains("unexpected argument"), "{stderr}");
+        }
+    }
+    let stderr = fails(
+        dir.path(),
+        &["run10x", "x", "g.gtf", "--min-molecules", "0"],
+    );
+    assert!(stderr.contains("has no effect"), "{stderr}");
+
+    write_inputs(dir.path(), "sample_Bioproduct.bam");
+    succeeds(
+        dir.path(),
+        &[
+            "runbd",
+            "sample_Bioproduct.bam",
+            "genes.gtf",
+            "--output",
+            "x.h5ad",
+            "-e",
+            "S1",
+        ],
+    );
+    assert!(dir.path().join("x.h5ad").exists());
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn counted_molecules_are_not_reported_as_trashed() {
+    let dir = tempfile::tempdir().unwrap();
+    write_inputs(dir.path(), "a.bam");
+    let stderr = succeeds(
+        dir.path(),
+        &[
+            "run",
+            "a.bam",
+            "genes.gtf",
+            "--cb-tag",
+            "CB",
+            "--ub-tag",
+            "MA",
+            "--cb-is-integer",
+            "--min-molecules",
+            "0",
+            "-l",
+            "Intermediate10X",
+            "--output",
+            "out.h5ad",
+        ],
+    );
+    let report = std::fs::read_to_string(dir.path().join("out.diagnostics.json")).unwrap();
+    assert!(report.contains("\"spliced\": 2"), "{report}");
+    assert!(!stderr.contains("trashed"), "{stderr}");
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn a_misspelled_logic_is_a_usage_error_not_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    for command in ["run", "run10x", "runbd"] {
+        let stderr = fails(dir.path(), &[command, "x", "g.gtf", "--logic", "Permisive"]);
+        assert!(stderr.contains("possible values"), "{command}: {stderr}");
+    }
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn umi_extension_help_lists_only_accepted_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let help = scindere(dir.path(), &["run", "--help"]).stdout;
+    let help = String::from_utf8(help).unwrap();
+    assert!(help.contains("`<N>bp`"), "{help}");
+    assert!(!help.contains("Cluster"), "{help}");
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn a_foreign_sorted_bam_does_not_suggest_write_output() {
+    let dir = tempfile::tempdir().unwrap();
+    write_inputs(dir.path(), "a.bam");
+    std::fs::write(dir.path().join("cellsorted_a.bam"), "junk").unwrap();
+    let stderr = fails(dir.path(), &["run", "a.bam", "genes.gtf", "--ub-tag", "MA"]);
+    assert!(stderr.contains("Move it aside and rerun"), "{stderr}");
 }
 
 #[cfg(not(feature = "bam"))]

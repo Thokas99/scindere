@@ -147,7 +147,6 @@ fn run_and_read_layers(
         false,
         1,
         1,
-        "0",
         &[],
         Some(cb_tag),
         Some(ub_tag),
@@ -384,7 +383,6 @@ fn h5ad_layers_expose_spliced_unspliced_and_ambiguous() {
         false,
         1,
         1,
-        "0",
         &[],
         Some("CB"),
         Some("MA"),
@@ -431,7 +429,6 @@ fn run_diagnostics(
         false,
         1,
         1,
-        "0",
         &[],
         Some("CB"),
         Some("MA"),
@@ -501,7 +498,7 @@ fn min_molecules_zero_keeps_every_cell() {
     // molecule threshold.
     let bam = write_bam(&dir.path().join("bd.bam"), &bd_sam());
     let counting = CountingOptions {
-        min_molecules: 0,
+        min_molecules: Some(0),
         ..CountingOptions::default()
     };
     let kept = run_and_read_layers(
@@ -519,7 +516,7 @@ fn min_molecules_zero_keeps_every_cell() {
     assert_eq!(kept.len(), 2, "{kept:?}");
 
     let inherited = CountingOptions {
-        min_molecules: 80,
+        min_molecules: Some(80),
         ..CountingOptions::default()
     };
     let filtered = run_and_read_layers(
@@ -551,7 +548,7 @@ fn min_molecules_boundary_is_exclusive() {
     let bam = write_bam(&dir.path().join("bd.bam"), &bd_sam());
     for (threshold, expected) in [(1u32, 2usize), (2, 0), (3, 0)] {
         let counting = CountingOptions {
-            min_molecules: threshold,
+            min_molecules: Some(threshold),
             ..CountingOptions::default()
         };
         let cells = run_and_read_layers(
@@ -583,7 +580,7 @@ fn whitelist_precedence_over_min_molecules() {
     let whitelist = dir.path().join("barcodes.tsv");
     std::fs::write(&whitelist, "1\n2\n").unwrap();
     let counting = CountingOptions {
-        min_molecules: 10_000,
+        min_molecules: Some(10_000),
         ..CountingOptions::default()
     };
     let cells = run_and_read_layers(
@@ -641,7 +638,6 @@ fn sample_prefix_distinguishes_shared_barcodes_across_samples() {
         false,
         1,
         1,
-        "0",
         &[],
         Some("CB"),
         Some("MA"),
@@ -714,7 +710,6 @@ fn native_identifiers_colliding_across_samples_are_rejected() {
         false,
         1,
         1,
-        "0",
         &[],
         Some("CB"),
         Some("MA"),
@@ -774,7 +769,6 @@ fn native_identifiers_are_unique_when_barcodes_are_disjoint() {
         false,
         1,
         1,
-        "0",
         &[],
         Some("CB"),
         Some("MA"),
@@ -863,7 +857,7 @@ fn repeated_runs_are_identical_and_settings_gate_resume() {
     let annotation = gtf(dir.path());
     let bam = write_bam(&dir.path().join("bd.bam"), &bd_sam());
     let counting = CountingOptions {
-        min_molecules: 0,
+        min_molecules: Some(0),
         no_sample_prefix: true,
         ..CountingOptions::default()
     };
@@ -884,7 +878,6 @@ fn repeated_runs_are_identical_and_settings_gate_resume() {
             false,
             1,
             1,
-            "0",
             &[],
             Some("CB"),
             Some("MA"),
@@ -951,7 +944,7 @@ fn native_identifiers_reach_the_h5ad() {
     let whitelist = dir.path().join("barcodes.tsv");
     std::fs::write(&whitelist, "1\n2\n").unwrap();
     let counting = CountingOptions {
-        min_molecules: 0,
+        min_molecules: Some(0),
         no_sample_prefix: true,
         ..CountingOptions::default()
     };
@@ -970,7 +963,6 @@ fn native_identifiers_reach_the_h5ad() {
         false,
         1,
         1,
-        "0",
         &[],
         Some("CB"),
         Some("MA"),

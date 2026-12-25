@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- A GTF or mask that cannot be read, and a GTF without exon records, stop the run instead of giving an empty matrix.
+- `runbd` finds the MEX whitelist beside a bare BAM name and reads deflated archives; an archive it cannot use is an error.
+- `run10x` and `runbd` gain the checkpoint, resume, batch and telemetry options of `run`.
+- `run` refuses several BAMs without `-c`, and equal BAM file names with `-c`.
+- Remove `--metadatatable`/`-s` and `--dump`/`-d`, which did nothing; `run10x` rejects `--min-molecules`; in `runbd`, `--output` wins over `--sampleid`.
+- A misspelled `--logic` is a usage error; `write-output` accepts a bare checkpoint name.
+- Reclaimable file cache no longer counts against the cgroup memory budget, and the "molitems trashed" warning counts only rejected molecules.
+
 ## Scindere 0.2.0 — native 10x and BD Rhapsody support
 
 - Add the `runbd` command for BD Rhapsody WTA: integer `CB` cell-label indexes, RSEC-adjusted `MA` molecular identifiers, `CN` putative-cell filtering, and discovery of the Bioproduct BAM and RSEC barcode whitelist from a pipeline folder.

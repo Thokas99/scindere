@@ -1526,6 +1526,18 @@ impl Logic for SmartSeq2 {
     }
 }
 
+/// Every name `logic_from_name` accepts.
+pub const LOGIC_NAMES: [&str; 8] = [
+    "Default",
+    "Permissive10X",
+    "Intermediate10X",
+    "ValidatedIntrons10X",
+    "Stricter10X",
+    "ObservedSpanning10X",
+    "Discordant10X",
+    "SmartSeq2",
+];
+
 /// Constructs a boxed Logic implementation by name. 'Default' is an alias for 'Permissive10X'. Panics on unknown names.
 pub fn logic_from_name(name: &str) -> Box<dyn Logic> {
     match name {

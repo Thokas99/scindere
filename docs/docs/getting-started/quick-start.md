@@ -7,7 +7,7 @@ This page takes one BAM from inspection to a loaded AnnData object. [Install Sci
 You need:
 
 - a position-sorted BAM with a cell-barcode tag and a UMI tag
-- an **uncompressed** GTF of the same genome build. A `.gtf.gz` gives an empty matrix and no error.
+- an **uncompressed** GTF of the same genome build. A `.gtf.gz` stops the run.
 - optionally, a barcode whitelist: one barcode per line, plain text or `.gz`
 
 ```sh

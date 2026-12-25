@@ -4,6 +4,8 @@ use anyhow::bail;
 use clap::Args;
 use std::path::Path;
 
+use crate::commands::run::{run_inner_with_options, with_telemetry, CountingOptions};
+
 /// Arguments for the `run10x` subcommand.
 ///
 /// `samplefolder` is the cellranger sample folder (must contain `outs/`).
@@ -11,6 +13,8 @@ use std::path::Path;
 /// All other options mirror the Python CLI options of the same name.
 #[derive(Args)]
 pub struct Run10xArgs {
+    #[command(flatten)]
+    pub counting: CountingOptions,
     /// Enable verbose (debug) logging
     #[arg(short, long)]
     pub verbose: bool,
@@ -19,14 +23,16 @@ pub struct Run10xArgs {
     pub samplefolder: String,
     /// Genome annotation GTF file
     pub gtffile: String,
-    /// Table containing metadata of the various samples (CSV; rows = samples, cols = entries)
-    #[arg(short = 's', long)]
-    pub metadatatable: Option<String>,
     /// GTF file containing intervals to mask (e.g. repeats)
     #[arg(short = 'm', long)]
     pub mask: Option<String>,
     /// The logic to use for molecule filtering (default: Default)
-    #[arg(short = 'l', long, default_value = "Default")]
+    #[arg(
+        short = 'l',
+        long,
+        default_value = "Default",
+        value_parser = crate::logic::LOGIC_NAMES
+    )]
     pub logic: String,
     /// Consider non-unique mappings (not recommended)
     #[arg(short = 'M', long, default_value_t = false)]
@@ -37,9 +43,6 @@ pub struct Run10xArgs {
     /// MB of memory per thread for samtools sort
     #[arg(long, default_value_t = 2048)]
     pub samtools_memory: usize,
-    /// Debug dump: save a molecular mapping report every N cells (0 = disabled)
-    #[arg(short = 'd', long, default_value = "0")]
-    pub dump: String,
     /// BAM tag for cell barcode (overrides auto-detection; e.g. `CB` or `XC`)
     #[arg(long)]
     pub cb_tag: Option<String>,
@@ -57,13 +60,6 @@ pub struct Run10xArgs {
     /// (alias of `--count-memory-mb`)
     #[arg(long)]
     pub memory: Option<String>,
-    /// Minimum spliced+unspliced molecules for a cell to reach the output;
-    /// 0 keeps every cell. Ignored when a barcode whitelist applies
-    #[arg(long)]
-    pub min_molecules: Option<u32>,
-    /// Keep the barcode alone as the cell identifier
-    #[arg(long)]
-    pub no_sample_prefix: bool,
 }
 
 /// Parses a `--memory` value: a plain number is MiB, a `K`/`M`/`G`/`T` suffix
@@ -101,6 +97,10 @@ pub fn parse_memory(value: &str) -> anyhow::Result<usize> {
 /// labels (`Clusters`) into `additional_ca`. Those float column attributes are
 /// currently omitted from this port.
 pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        args.counting.min_molecules.is_none(),
+        "--min-molecules has no effect in run10x: the Cell Ranger barcode list always applies"
+    );
     let sf = Path::new(&args.samplefolder);
 
     // `--output sample.h5ad` names the file and its folder, the documented form
@@ -132,7 +132,7 @@ pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
         _ => (None, None),
     };
 
-    let mut counting = crate::commands::run::CountingOptions::default();
+    let mut counting = args.counting.clone();
     counting.count_threads = args.threads.unwrap_or(counting.count_threads);
     counting.count_memory_mb = args
         .memory
@@ -140,8 +140,6 @@ pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
         .map(parse_memory)
         .transpose()?
         .unwrap_or(counting.count_memory_mb);
-    counting.min_molecules = args.min_molecules.unwrap_or(counting.min_molecules);
-    counting.no_sample_prefix = args.no_sample_prefix;
 
     // Check cellranger completion log
     let log_path = sf.join("_log");
@@ -192,7 +190,6 @@ pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
         args.multimap,
         args.samtools_threads,
         args.samtools_memory,
-        &args.dump,
         args.cb_tag.as_deref(),
         args.ub_tag.as_deref(),
         &counting,
@@ -213,35 +210,35 @@ fn run10x_with_options(
     multimap: bool,
     samtools_threads: usize,
     samtools_memory: usize,
-    dump: &str,
     cb_tag: Option<&str>,
     ub_tag: Option<&str>,
-    counting: &crate::commands::run::CountingOptions,
+    counting: &CountingOptions,
 ) -> anyhow::Result<()> {
-    crate::commands::run::run_inner_with_options(
-        bamfile,
-        gtffile,
-        bcfile,
-        outputfolder,
-        sampleid,
-        mask,
-        false,
-        logic,
-        false,
-        "no",
-        multimap,
-        samtools_threads,
-        samtools_memory,
-        dump,
-        &[],
-        cb_tag,
-        ub_tag,
-        None,
-        false,
-        None,
-        counting,
-        &mut None,
-    )
+    with_telemetry(counting, |telemetry| {
+        run_inner_with_options(
+            bamfile,
+            gtffile,
+            bcfile,
+            outputfolder,
+            sampleid,
+            mask,
+            false,
+            logic,
+            false,
+            "no",
+            multimap,
+            samtools_threads,
+            samtools_memory,
+            &[],
+            cb_tag,
+            ub_tag,
+            None,
+            false,
+            None,
+            counting,
+            telemetry,
+        )
+    })
 }
 
 /// Locate the filtered barcodes file inside a CellRanger output folder.

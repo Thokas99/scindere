@@ -46,8 +46,9 @@ pub struct CountingOptions {
     pub count_threads: usize,
     /// Minimum spliced+unspliced molecules for a cell to reach the output.
     /// 0 keeps every cell. Ignored when a barcode whitelist is supplied
-    #[arg(long, default_value_t = 80)]
-    pub min_molecules: u32,
+    /// [default: 80]
+    #[arg(long)]
+    pub min_molecules: Option<u32>,
     /// Keep the barcode alone as the cell identifier instead of prefixing it
     /// with the sample name
     #[arg(long, default_value_t = false)]
@@ -64,7 +65,7 @@ impl Default for CountingOptions {
             cell_batch_size: 100,
             count_memory_mb: 512,
             count_threads: 1,
-            min_molecules: 80,
+            min_molecules: None,
             no_sample_prefix: false,
             telemetry_jsonl: None,
         }
@@ -73,7 +74,7 @@ impl Default for CountingOptions {
 
 /// Arguments for the generic `run` subcommand.
 ///
-/// Accepts one or more BAM files and a genome annotation GTF. All other
+/// Accepts one BAM (or one per cell with `-c`) and a genome annotation GTF. All other
 /// options give fine-grained control over barcodes, logic, samtools
 /// and parallelism.
 #[derive(Args)]
@@ -86,7 +87,7 @@ pub struct RunArgs {
     #[arg(short, long)]
     pub verbose: bool,
 
-    /// One or more BAM files (position-sorted)
+    /// Position-sorted BAM; with `-c`, one BAM per cell
     #[arg(required = true)]
     pub bamfile: Vec<String>,
     /// Genome annotation GTF file
@@ -100,9 +101,6 @@ pub struct RunArgs {
     /// Sample name used as the output filename stem
     #[arg(short = 'e', long)]
     pub sampleid: Option<String>,
-    /// CSV metadata table; rows = samples, cols = entries
-    #[arg(short = 's', long)]
-    pub metadatatable: Option<String>,
     /// GTF file containing genomic intervals to mask (e.g. repeats)
     #[arg(short = 'm', long)]
     pub mask: Option<String>,
@@ -110,13 +108,18 @@ pub struct RunArgs {
     #[arg(short = 'c', long, default_value_t = false)]
     pub onefilepercell: bool,
     /// Molecule-filtering logic class name (default: Default)
-    #[arg(short = 'l', long, default_value = "Default")]
+    #[arg(
+        short = 'l',
+        long,
+        default_value = "Default",
+        value_parser = crate::logic::LOGIC_NAMES
+    )]
     pub logic: String,
     /// Do not use UMI information (read-count mode)
     #[arg(short = 'U', long, default_value_t = false)]
     pub without_umi: bool,
     /// Extend UMI identity to include genomic position context
-    /// (`no`, `chr`, `Gene`, `Cluster`, `all`)
+    /// (`no`, `chr`, `Gene`, `<N>bp`)
     #[arg(short = 'u', long, default_value = "no")]
     pub umi_extension: String,
     /// Consider non-unique mappings (not recommended)
@@ -128,9 +131,6 @@ pub struct RunArgs {
     /// MiB per sort chunk for the built-in Rust barcode sort
     #[arg(long, default_value_t = 2048)]
     pub samtools_memory: usize,
-    /// Debug dump: save a molecular mapping report every N cells (0 = disabled)
-    #[arg(short = 'd', long, default_value = "0")]
-    pub dump: String,
     /// BAM tag for cell barcode (overrides auto-detection; e.g. `CB` or `XC`)
     #[arg(long = "cb-tag", alias = "cell-tag", alias = "cb")]
     pub cb_tag: Option<String>,
@@ -159,12 +159,6 @@ pub struct RunArgs {
 ///
 /// Thin wrapper that forwards all [`RunArgs`] fields to the counting pipeline.
 pub fn run(args: RunArgs) -> anyhow::Result<()> {
-    let mut telemetry = args
-        .counting
-        .telemetry_jsonl
-        .as_deref()
-        .map(Telemetry::open)
-        .transpose()?;
     // `--output sample.h5ad` names the file and its folder.
     let (outputfolder, sampleid) = match args.output.as_deref() {
         Some(o) if o != "-" => {
@@ -195,34 +189,46 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
         .map(crate::commands::run10x::parse_memory)
         .transpose()?
         .unwrap_or(counting.count_memory_mb);
-    let result = run_inner_with_options(
-        &args.bamfile,
-        &args.gtffile,
-        args.bcfile.as_deref(),
-        outputfolder.as_deref(),
-        sampleid.as_deref(),
-        args.mask.as_deref(),
-        args.onefilepercell,
-        &args.logic,
-        args.without_umi,
-        &args.umi_extension,
-        args.multimap,
-        args.samtools_threads,
-        args.samtools_memory,
-        &args.dump,
-        &[],
-        args.cb_tag.as_deref(),
-        args.ub_tag.as_deref(),
-        args.sample_tag.as_deref(),
-        args.technology.cb_is_integer,
-        args.technology.putative_cell_tag.as_deref(),
-        &counting,
-        &mut telemetry,
-    );
-    if let Err(error) = &result {
-        if let Some(telemetry) = telemetry.as_mut() {
-            let _ = telemetry.error(error);
-        }
+    with_telemetry(&counting, |telemetry| {
+        run_inner_with_options(
+            &args.bamfile,
+            &args.gtffile,
+            args.bcfile.as_deref(),
+            outputfolder.as_deref(),
+            sampleid.as_deref(),
+            args.mask.as_deref(),
+            args.onefilepercell,
+            &args.logic,
+            args.without_umi,
+            &args.umi_extension,
+            args.multimap,
+            args.samtools_threads,
+            args.samtools_memory,
+            &[],
+            args.cb_tag.as_deref(),
+            args.ub_tag.as_deref(),
+            args.sample_tag.as_deref(),
+            args.technology.cb_is_integer,
+            args.technology.putative_cell_tag.as_deref(),
+            &counting,
+            telemetry,
+        )
+    })
+}
+
+/// Runs one counting command with its `--telemetry-jsonl` sink, recording a failure there.
+pub(crate) fn with_telemetry(
+    counting: &CountingOptions,
+    count: impl FnOnce(&mut Option<Telemetry>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut telemetry = counting
+        .telemetry_jsonl
+        .as_deref()
+        .map(Telemetry::open)
+        .transpose()?;
+    let result = count(&mut telemetry);
+    if let (Err(error), Some(telemetry)) = (&result, telemetry.as_mut()) {
+        let _ = telemetry.error(error);
     }
     result
 }
@@ -297,7 +303,6 @@ pub(crate) fn run_inner_with_options(
     multimap: bool,
     samtools_threads: usize,
     samtools_memory: usize,
-    dump: &str,
     additional_ca: &[(&str, Vec<f32>)],
     cb_tag: Option<&str>,
     ub_tag: Option<&str>,
@@ -335,6 +340,20 @@ pub(crate) fn run_inner_with_options(
         bail!("Inputs incompatibility. --bcfile/-b used together with --onefilepercell/-c.");
     }
 
+    if multi {
+        anyhow::ensure!(
+            onefilepercell,
+            "several BAM files would give one barcode two cells with the same ID; merge them first (samtools merge), or pass -c if each file is one cell"
+        );
+        let mut names = HashSet::new();
+        anyhow::ensure!(
+            bamfile
+                .iter()
+                .all(|f| names.insert(Path::new(f).file_name())),
+            "-c names each cell after its BAM, and two inputs have the same file name"
+        );
+    }
+
     let sampleid: String = match sampleid {
         Some(s) => s.to_string(),
         None => {
@@ -343,24 +362,7 @@ pub(crate) fn run_inner_with_options(
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            if multi && !onefilepercell {
-                let full_name: String = bamfile
-                    .iter()
-                    .map(|f| {
-                        Path::new(f)
-                            .file_stem()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("_");
-                if full_name.len() > 50 {
-                    format!("multi_input_{}_{}", stem0, id_generator(5))
-                } else {
-                    format!("multi_input_{}_and_others_{}", full_name, id_generator(5))
-                }
-            } else if multi && onefilepercell {
+            if multi {
                 format!("onefilepercell_{}_and_others_{}", stem0, id_generator(5))
             } else {
                 format!("{}_{}", stem0, id_generator(5))
@@ -431,7 +433,7 @@ pub(crate) fn run_inner_with_options(
         valid_bcset,
         umi_ext,
         onefilepercell,
-        dump,
+        "0",
         outputfolder.clone(),
     )?;
 
@@ -476,9 +478,10 @@ pub(crate) fn run_inner_with_options(
         log::info!("Putative-cell filtering enabled on BAM tag '{cn}'");
         exincounter.putative_cell_tag = Some(cn.to_string());
     }
-    exincounter.min_molecules = counting.min_molecules;
+    let min_molecules = counting.min_molecules.unwrap_or(80);
+    exincounter.min_molecules = min_molecules;
     exincounter.sample_prefix = !counting.no_sample_prefix;
-    if counting.min_molecules == 0 {
+    if min_molecules == 0 {
         log::info!("Minimum-molecule cell filtering disabled");
     }
     if counting.no_sample_prefix {
@@ -609,7 +612,7 @@ pub(crate) fn run_inner_with_options(
         sample_tag,
         cb_is_integer,
         putative_cell_tag.unwrap_or(""),
-        counting.min_molecules,
+        min_molecules,
         !counting.no_sample_prefix,
         provenance,
     ))?;
@@ -778,7 +781,6 @@ pub(crate) fn run_inner_with_options(
     multimap: bool,
     samtools_threads: usize,
     samtools_memory: usize,
-    dump: &str,
     additional_ca: &[(&str, Vec<f32>)],
     cb_tag: Option<&str>,
     ub_tag: Option<&str>,

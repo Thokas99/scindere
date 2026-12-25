@@ -16,7 +16,7 @@ use clap::Args;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::commands::run::{run_inner_with_options, CountingOptions};
+use crate::commands::run::{run_inner_with_options, with_telemetry, CountingOptions};
 
 /// Arguments for the `runbd` subcommand.
 ///
@@ -25,6 +25,8 @@ use crate::commands::run::{run_inner_with_options, CountingOptions};
 /// the sample name are discovered.
 #[derive(Args)]
 pub struct RunBdArgs {
+    #[command(flatten)]
+    pub counting: CountingOptions,
     /// Enable verbose (debug) logging
     #[arg(short, long)]
     pub verbose: bool,
@@ -57,7 +59,12 @@ pub struct RunBdArgs {
     #[arg(short = 'm', long)]
     pub mask: Option<String>,
     /// Molecule-filtering logic class name (default: Default)
-    #[arg(short = 'l', long, default_value = "Default")]
+    #[arg(
+        short = 'l',
+        long,
+        default_value = "Default",
+        value_parser = crate::logic::LOGIC_NAMES
+    )]
     pub logic: String,
     /// BAM tag for cell barcodes (default: `CB`)
     #[arg(long)]
@@ -76,13 +83,6 @@ pub struct RunBdArgs {
     /// (alias of `--count-memory-mb`)
     #[arg(long)]
     pub memory: Option<String>,
-    /// Minimum spliced+unspliced molecules for a cell to reach the output;
-    /// 0 keeps every cell. Ignored when a barcode whitelist applies
-    #[arg(long)]
-    pub min_molecules: Option<u32>,
-    /// Keep the cell-label index alone as the cell identifier
-    #[arg(long)]
-    pub no_sample_prefix: bool,
     /// Number of workers for the built-in Rust barcode sort
     #[arg(long, default_value_t = 16)]
     pub samtools_threads: usize,
@@ -121,7 +121,7 @@ pub fn runbd(args: RunBdArgs) -> anyhow::Result<()> {
                 .unwrap_or_else(|| "CN".to_string()),
         )
     };
-    let mut counting = crate::commands::run::CountingOptions::default();
+    let mut counting = args.counting.clone();
     counting.count_threads = args.threads.unwrap_or(counting.count_threads);
     counting.count_memory_mb = args
         .memory
@@ -129,8 +129,6 @@ pub fn runbd(args: RunBdArgs) -> anyhow::Result<()> {
         .map(crate::commands::run10x::parse_memory)
         .transpose()?
         .unwrap_or(counting.count_memory_mb);
-    counting.min_molecules = args.min_molecules.unwrap_or(counting.min_molecules);
-    counting.no_sample_prefix = args.no_sample_prefix;
     let cb_tag = args.cb_tag.clone().unwrap_or_else(|| "CB".to_string());
     let ub_tag = args.ub_tag.clone().unwrap_or_else(|| "MA".to_string());
 
@@ -168,10 +166,11 @@ pub fn runbd(args: RunBdArgs) -> anyhow::Result<()> {
         "no BD Rhapsody BAM found at {}",
         args.sample
     );
-    let sampleid = if !sampleid.is_empty() {
-        sampleid
-    } else if !output_stem.is_empty() {
+    // `--output` names the file, so it wins over `--sampleid`.
+    let sampleid = if !output_stem.is_empty() {
         output_stem
+    } else if !sampleid.is_empty() {
+        sampleid
     } else {
         // BD names the assay BAM `[sample]_Bioproduct.bam`; the folder case
         // already carried the sample name, so the BAM stem without the suffix
@@ -200,31 +199,32 @@ pub fn runbd(args: RunBdArgs) -> anyhow::Result<()> {
         bail!("Output already exists: {}. Aborted!", out.display());
     }
 
-    run_inner_with_options(
-        &bamfile,
-        &gtffile,
-        bcfile.as_deref(),
-        output_folder.as_deref(),
-        Some(&sampleid),
-        args.mask.as_deref(),
-        false,
-        &args.logic,
-        false,
-        "no",
-        false,
-        args.samtools_threads,
-        args.samtools_memory,
-        "0",
-        &[],
-        Some(&cb_tag),
-        Some(&ub_tag),
-        sample_tag.as_deref(),
-        // The cell-label index is an integer, not a nucleotide sequence.
-        true,
-        putative_cell_tag.as_deref(),
-        &counting,
-        &mut None,
-    )
+    with_telemetry(&counting, |telemetry| {
+        run_inner_with_options(
+            &bamfile,
+            &gtffile,
+            bcfile.as_deref(),
+            output_folder.as_deref(),
+            Some(&sampleid),
+            args.mask.as_deref(),
+            false,
+            &args.logic,
+            false,
+            "no",
+            false,
+            args.samtools_threads,
+            args.samtools_memory,
+            &[],
+            Some(&cb_tag),
+            Some(&ub_tag),
+            sample_tag.as_deref(),
+            // The cell-label index is an integer, not a nucleotide sequence.
+            true,
+            putative_cell_tag.as_deref(),
+            &counting,
+            telemetry,
+        )
+    })
 }
 
 /// Resolves the BAM files, sample name and barcode whitelist for one BD input.
@@ -247,6 +247,7 @@ pub(crate) fn resolve_bd_inputs(
     } else {
         let folder = input
             .parent()
+            .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_string_lossy()
             .to_string();
@@ -255,7 +256,7 @@ pub(crate) fn resolve_bd_inputs(
     let sampleid = sampleid.unwrap_or_default().to_string();
     let bcfile = match bcfile {
         Some(b) => Some(b.to_string()),
-        None => discover_rsec_barcodes(Path::new(&folder)),
+        None => discover_rsec_barcodes(Path::new(&folder))?,
     };
     Ok((bamfile, sampleid, bcfile))
 }
@@ -298,13 +299,14 @@ fn discover_bd_bam(folder: &Path) -> anyhow::Result<PathBuf> {
 
 /// Locates the putative-cell whitelist inside a `_RSEC_MolsPerCell_MEX.zip`.
 ///
-/// The archive holds gzip-compressed `barcodes.tsv` listing integer cell-label
-/// indexes, which are exactly the values the `CB` tag carries, so the zip is
-/// read directly and written to a plain TSV for the counting pipeline.
-/// Returns `None` when no MEX archive is present.
-fn discover_rsec_barcodes(folder: &Path) -> Option<String> {
-    let zip_path = std::fs::read_dir(folder)
-        .ok()?
+/// The archive's `barcodes.tsv` lists integer cell-label indexes, which are
+/// exactly the values the `CB` tag carries, so it is written out as a plain TSV
+/// for the counting pipeline. Returns `None` when no MEX archive is present; an
+/// archive that cannot be used is an error, never "count every cell".
+fn discover_rsec_barcodes(folder: &Path) -> anyhow::Result<Option<String>> {
+    let Some(zip_path) = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|entry| entry.path())
         .find(|path| {
@@ -312,29 +314,37 @@ fn discover_rsec_barcodes(folder: &Path) -> Option<String> {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .ends_with("_RSEC_MolsPerCell_MEX.zip")
-        })?;
-    let barcodes = extract_barcodes_member(&zip_path)?;
+        })
+    else {
+        return Ok(None);
+    };
+    let barcodes = extract_barcodes_member(&zip_path).with_context(|| {
+        format!(
+            "No readable barcodes.tsv in {}; pass --bcfile",
+            zip_path.display()
+        )
+    })?;
     let plain = zip_path.with_extension("barcodes.tsv");
-    std::fs::write(&plain, &barcodes)
-        .inspect_err(|e| log::error!("Cannot write {}: {e}", plain.display()))
-        .ok()?;
+    // Rewriting would change the modification time that resume compares.
+    if std::fs::read_to_string(&plain).ok().as_deref() != Some(barcodes.as_str()) {
+        std::fs::write(&plain, &barcodes)
+            .with_context(|| format!("Cannot write {}; pass --bcfile", plain.display()))?;
+    }
     log::info!(
         "Read {} putative-cell barcodes from {}",
         barcodes.lines().count(),
         zip_path.display()
     );
-    Some(plain.to_string_lossy().to_string())
+    Ok(Some(plain.to_string_lossy().to_string()))
 }
 
-/// Reads `barcodes.tsv` (gzip-compressed) out of a BD MEX zip archive.
-///
-/// BD writes the member stored (not deflated) in practice, but it is gzipped by
-/// convention, so both encodings are accepted.
+/// Reads `barcodes.tsv` out of a BD MEX zip archive. The member may be stored or
+/// deflated, and its contents may themselves be gzip-compressed.
 fn extract_barcodes_member(zip_path: &Path) -> Option<String> {
     // shortcut: reads only the small `barcodes.tsv` member; no zip dependency
     // is added for a single member.
     let raw = std::fs::read(zip_path).ok()?;
-    let barcodes = find_stored_member(&raw, "barcodes.tsv")?;
+    let barcodes = find_member(&raw, "barcodes.tsv")?;
     // BD names the member `barcodes.tsv` but gzip-compresses its contents.
     if barcodes.starts_with(&[0x1f, 0x8b]) {
         let mut out = String::new();
@@ -347,16 +357,14 @@ fn extract_barcodes_member(zip_path: &Path) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Recovers a stored (uncompressed) zip member's bytes from a zip image.
-///
-/// Local file headers are scanned for the member name and the data are read
-/// from the header's uncompressed size, which covers the stored case; a
-/// deflated member is decompressed only when it is gzip-framed.
-fn find_stored_member(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
+/// Recovers a zip member's bytes from a zip image by scanning local file
+/// headers. Stored (0) and deflated (8) members are supported.
+fn find_member(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
     let signature = [0x50, 0x4b, 0x03, 0x04];
     let mut offset = 0usize;
     while let Some(start) = find_subslice(&bytes[offset..], &signature) {
         let header = offset + start;
+        let method = u16::from_le_bytes(bytes.get(header + 8..header + 10)?.try_into().ok()?);
         let compressed =
             u32::from_le_bytes(bytes.get(header + 18..header + 22)?.try_into().ok()?) as usize;
         let name_len =
@@ -366,7 +374,18 @@ fn find_stored_member(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
         let member = bytes.get(header + 30..header + 30 + name_len)?;
         if member == name.as_bytes() {
             let data = header + 30 + name_len + extra_len;
-            return bytes.get(data..data + compressed).map(<[u8]>::to_vec);
+            return match method {
+                0 => bytes.get(data..data + compressed).map(<[u8]>::to_vec),
+                // A deflate stream ends itself, so a zero header size is fine.
+                8 => {
+                    let mut out = Vec::new();
+                    flate2::read::DeflateDecoder::new(bytes.get(data..)?)
+                        .read_to_end(&mut out)
+                        .ok()?;
+                    Some(out)
+                }
+                _ => None,
+            };
         }
         offset = header + 4;
     }
@@ -459,10 +478,15 @@ mod tests {
     #[test]
     fn stored_barcodes_member_is_recovered_from_zip() {
         let zip = zip_with_member("barcodes.tsv", b"1\n2\n3\n", true);
-        assert_eq!(
-            find_stored_member(&zip, "barcodes.tsv").unwrap(),
-            b"1\n2\n3\n"
-        );
+        assert_eq!(find_member(&zip, "barcodes.tsv").unwrap(), b"1\n2\n3\n");
+    }
+
+    #[test]
+    fn deflated_barcodes_member_is_inflated_and_other_methods_are_rejected() {
+        let mut zip = zip_with_member("barcodes.tsv", b"1\n2\n3\n", false);
+        assert_eq!(find_member(&zip, "barcodes.tsv").unwrap(), b"1\n2\n3\n");
+        zip[8] = 12; // bzip2
+        assert!(find_member(&zip, "barcodes.tsv").is_none());
     }
 
     #[test]
@@ -499,7 +523,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let zip = dir.path().join("sample_RSEC_MolsPerCell_MEX.zip");
         std::fs::write(&zip, zip_with_member("barcodes.tsv", b"1\n2\n3\n", true)).unwrap();
-        let path = discover_rsec_barcodes(dir.path()).expect("barcodes discovered");
+        let path = discover_rsec_barcodes(dir.path())
+            .unwrap()
+            .expect("barcodes discovered");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\n2\n3\n");
         assert!(path.ends_with("barcodes.tsv"));
     }
@@ -507,6 +533,6 @@ mod tests {
     #[test]
     fn discover_rsec_barcodes_returns_none_without_mex_archive() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(discover_rsec_barcodes(dir.path()).is_none());
+        assert!(discover_rsec_barcodes(dir.path()).unwrap().is_none());
     }
 }
