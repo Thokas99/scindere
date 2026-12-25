@@ -79,14 +79,7 @@ fn h5ad_is_the_only_output() {
         assert!(!output.status.success(), "{args:?} succeeded");
         String::from_utf8(output.stderr).unwrap()
     };
-    for command in [
-        "run",
-        "run10x",
-        "runbd",
-        "run-dropest",
-        "run-smartseq2",
-        "write-output",
-    ] {
+    for command in ["run", "run10x", "runbd", "write-output"] {
         for flag in ["--output-format", "--dtype"] {
             let stderr = help_or_error(&[command, flag, "x"]);
             assert!(
@@ -174,4 +167,19 @@ fn inspect_reports_bam_feature_requirement_when_disabled() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("BAM support required. Recompile with: cargo build --features bam"));
+}
+
+#[test]
+fn dropest_and_smartseq2_subcommands_are_gone() {
+    for command in ["run-dropest", "dropest-bc-correct", "run-smartseq2"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_scindere"))
+            .args([command, "--help"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("unrecognized subcommand"),
+            "{command}: {stderr}"
+        );
+    }
 }

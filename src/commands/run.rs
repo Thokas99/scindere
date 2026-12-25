@@ -157,7 +157,7 @@ pub struct RunArgs {
 
 /// Quantifies RNA molecules from generic BAM input.
 ///
-/// Thin wrapper that forwards all [`RunArgs`] fields to [`run_inner`].
+/// Thin wrapper that forwards all [`RunArgs`] fields to the counting pipeline.
 pub fn run(args: RunArgs) -> anyhow::Result<()> {
     let mut telemetry = args
         .counting
@@ -252,7 +252,7 @@ pub fn id_generator(size: usize) -> String {
 /// Core molecule-counting pipeline shared by the run subcommands.
 ///
 /// Translated from `_run._run` in Python. All higher-level entry points
-/// (`run10x`, `run_dropest`, `run_smartseq2`, `run`) call this function.
+/// (`run`, `run10x`, `runbd`) call this function.
 ///
 /// # Pipeline steps
 /// 1. **Resolve inputs** — validate BAM/barcode combinations; auto-generate
@@ -281,56 +281,6 @@ pub fn id_generator(size: usize) -> String {
 /// - Memory and CPU availability are read directly from `/proc/meminfo` and
 ///   `/proc/cpuinfo` rather than via `subprocess` / `multiprocessing`.
 /// - The `test` / pickle-debug shortcut present in the Python code is omitted.
-#[cfg(feature = "bam")]
-pub fn run_inner(
-    bamfile: &[String],
-    gtffile: &str,
-    bcfile: Option<&str>,
-    outputfolder: Option<&str>,
-    sampleid: Option<&str>,
-    repmask: Option<&str>,
-    onefilepercell: bool,
-    logic: &str,
-    without_umi: bool,
-    umi_extension: &str,
-    multimap: bool,
-    samtools_threads: usize,
-    samtools_memory: usize,
-    dump: &str,
-    additional_ca: &[(&str, Vec<f32>)],
-    cb_tag: Option<&str>,
-    ub_tag: Option<&str>,
-    sample_tag: Option<&str>,
-    cb_is_integer: bool,
-    putative_cell_tag: Option<&str>,
-) -> anyhow::Result<()> {
-    let mut telemetry = None;
-    run_inner_with_options(
-        bamfile,
-        gtffile,
-        bcfile,
-        outputfolder,
-        sampleid,
-        repmask,
-        onefilepercell,
-        logic,
-        without_umi,
-        umi_extension,
-        multimap,
-        samtools_threads,
-        samtools_memory,
-        dump,
-        additional_ca,
-        cb_tag,
-        ub_tag,
-        sample_tag,
-        cb_is_integer,
-        putative_cell_tag,
-        &CountingOptions::default(),
-        &mut telemetry,
-    )
-}
-
 #[cfg(feature = "bam")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_inner_with_options(
@@ -814,32 +764,6 @@ pub(crate) fn run_inner_with_options(
 ///
 /// Recompile with `cargo build --features bam` to enable BAM support.
 #[cfg(not(feature = "bam"))]
-pub fn run_inner(
-    _bamfile: &[String],
-    _gtffile: &str,
-    _bcfile: Option<&str>,
-    _outputfolder: Option<&str>,
-    _sampleid: Option<&str>,
-    _repmask: Option<&str>,
-    _onefilepercell: bool,
-    _logic: &str,
-    _without_umi: bool,
-    _umi_extension: &str,
-    _multimap: bool,
-    _samtools_threads: usize,
-    _samtools_memory: usize,
-    _dump: &str,
-    _additional_ca: &[(&str, Vec<f32>)],
-    cb_tag: Option<&str>,
-    ub_tag: Option<&str>,
-    sample_tag: Option<&str>,
-    _cb_is_integer: bool,
-    _putative_cell_tag: Option<&str>,
-) -> anyhow::Result<()> {
-    anyhow::bail!("BAM support required. Recompile with: cargo build --features bam")
-}
-
-#[cfg(not(feature = "bam"))]
 pub(crate) fn run_inner_with_options(
     bamfile: &[String],
     gtffile: &str,
@@ -912,9 +836,7 @@ fn num_cpus() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
     use std::time::Duration;
-    use tempfile::NamedTempFile;
 
     // ── id_generator ──────────────────────────────────────────────────────────
 
@@ -1073,39 +995,6 @@ mod tests {
         assert!(id.starts_with("onefilepercell_"), "got: {id}");
     }
 
-    // ── load_mapping_tsv (dropest_bc_correct) ─────────────────────────────────
-
-    #[test]
-    fn load_mapping_tsv_parses_two_column_tsv() {
-        let mut f = NamedTempFile::new().unwrap();
-        writeln!(f, "ORIGBC1\tCORRBC1").unwrap();
-        writeln!(f, "ORIGBC2\tCORRBC2").unwrap();
-        let map =
-            crate::commands::dropest_bc_correct::load_mapping_tsv_pub(f.path().to_str().unwrap())
-                .unwrap();
-        assert_eq!(map.get("ORIGBC1").map(|s| s.as_str()), Some("CORRBC1"));
-        assert_eq!(map.get("ORIGBC2").map(|s| s.as_str()), Some("CORRBC2"));
-    }
-
-    #[test]
-    fn load_mapping_tsv_skips_blank_lines() {
-        let mut f = NamedTempFile::new().unwrap();
-        writeln!(f, "A\tB").unwrap();
-        writeln!(f, "").unwrap();
-        writeln!(f, "C\tD").unwrap();
-        let map =
-            crate::commands::dropest_bc_correct::load_mapping_tsv_pub(f.path().to_str().unwrap())
-                .unwrap();
-        assert_eq!(map.len(), 2);
-    }
-
-    #[test]
-    fn load_mapping_tsv_missing_file_returns_error() {
-        let result =
-            crate::commands::dropest_bc_correct::load_mapping_tsv_pub("/nonexistent/path.tsv");
-        assert!(result.is_err());
-    }
-
     // ── --cb-tag / --ub-tag CLI parsing ───────────────────────────────────────
 
     /// Thin wrapper so RunArgs (which derives Args, not Parser) can be parsed
@@ -1178,7 +1067,7 @@ mod tests {
 
     // ── sample-tag demultiplexing: composite cell-key → CellID / SampleID ──────
     //
-    // Mirrors the inline logic in `run_inner` that splits each "{sample}|{bc}"
+    // Mirrors the inline logic in `run_inner_with_options` that splits each "{sample}|{bc}"
     // counting key into a CellID and a SampleID. Kept in sync by hand, in the
     // same test-only style as `parse_gem_grp` / `derive_sampleid` above.
 

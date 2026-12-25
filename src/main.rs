@@ -19,9 +19,6 @@ enum Commands {
     Run10x(scindere::commands::run10x::Run10xArgs),
     #[command(name = "runbd", alias = "run-bd")]
     RunBd(scindere::commands::runbd::RunBdArgs),
-    RunDropest(scindere::commands::run_dropest::RunDropestArgs),
-    RunSmartseq2(scindere::commands::run_smartseq2::RunSmartseq2Args),
-    DropestBcCorrect(scindere::commands::dropest_bc_correct::DropestBcCorrectArgs),
     WriteOutput(scindere::commands::write_output::WriteOutputArgs),
 }
 
@@ -32,9 +29,6 @@ fn main() -> anyhow::Result<()> {
         Commands::Inspect(a) => a.verbose,
         Commands::Run10x(a) => a.verbose,
         Commands::RunBd(a) => a.verbose,
-        Commands::RunDropest(a) => a.verbose,
-        Commands::RunSmartseq2(a) => a.verbose,
-        Commands::DropestBcCorrect(a) => a.verbose,
         Commands::WriteOutput(a) => a.verbose,
     };
     let level = if verbose {
@@ -48,11 +42,6 @@ fn main() -> anyhow::Result<()> {
         Commands::Inspect(args) => scindere::commands::inspect::inspect(args),
         Commands::Run10x(args) => scindere::commands::run10x::run10x(args),
         Commands::RunBd(args) => scindere::commands::runbd::runbd(args),
-        Commands::RunDropest(args) => scindere::commands::run_dropest::run_dropest(args),
-        Commands::RunSmartseq2(args) => scindere::commands::run_smartseq2::run_smartseq2(args),
-        Commands::DropestBcCorrect(args) => {
-            scindere::commands::dropest_bc_correct::dropest_bc_correct(args)
-        }
         Commands::WriteOutput(args) => scindere::commands::write_output::write_output(args),
     }
 }

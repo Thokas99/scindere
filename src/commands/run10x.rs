@@ -4,8 +4,6 @@ use anyhow::bail;
 use clap::Args;
 use std::path::Path;
 
-use super::run::run_inner;
-
 /// Arguments for the `run10x` subcommand.
 ///
 /// `samplefolder` is the cellranger sample folder (must contain `outs/`).
@@ -94,7 +92,7 @@ pub fn parse_memory(value: &str) -> anyhow::Result<usize> {
 ///
 /// Locates the position-sorted BAM (`outs/possorted_genome_bam.bam`) and the
 /// filtered barcodes file automatically from the CellRanger output folder, then
-/// delegates to [`run_inner`].
+/// delegates to the shared counting pipeline.
 ///
 /// Checks the CellRanger `_log` file for a successful completion marker and
 /// aborts if the expected output file already exists.
@@ -201,7 +199,7 @@ pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
     )
 }
 
-/// Shared 10x entry point: delegates to [`super::run::run_inner`] with the
+/// Shared 10x entry point: delegates to the counting pipeline with the
 /// 10x Chromium conventions (no sample demultiplexing, string cell barcodes,
 /// no putative-cell tag).
 fn run10x_with_options(
