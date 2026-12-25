@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://thokas99.github.io/scindere/assets/scindere-mark.svg" width="120" alt="Scindere branching transcript mark">
+  <img src="https://thokas99.github.io/scindere/assets/scindere-mark.svg" width="120" alt="Scindere logo, a bar cut in two">
 </p>
 <h1 align="center">Scindere</h1>
 <p align="center"><strong>Resource-aware RNA splicing quantification for single-cell transcriptomics.</strong></p>

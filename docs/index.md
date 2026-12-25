@@ -3,7 +3,7 @@ title: Scindere
 ---
 
 <p align="center">
-  <img src="assets/scindere-mark.svg" width="120" alt="Scindere branching transcript mark">
+  <img src="assets/scindere-mark.svg" width="120" alt="Scindere logo, a bar cut in two">
 </p>
 
 # Scindere
