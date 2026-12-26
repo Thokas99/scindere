@@ -17,9 +17,7 @@ Scindere counts spliced, unspliced and ambiguous molecules per cell and gene. It
 These counts are the input to RNA velocity; Scindere does not infer velocity. Molecule classification follows [velocyto](docs/about/citation.md).
 
 ```sh
-cargo install --locked \
-  --branch main \
-  --git https://github.com/Thokas99/scindere
+cargo install --locked scindere
 scindere run10x sample/ genes.gtf
 ```
 

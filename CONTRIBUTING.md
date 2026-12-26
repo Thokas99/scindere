@@ -52,4 +52,4 @@ The regression suite covers generated BAM fixtures, checkpoint resume and corrup
 
 Read [output and checkpoint recovery](https://thokas99.github.io/scindere/docs/user-guide/output/#checkpoint-format-and-compatibility) before changing serialization. Keep feature claims in the project README aligned with the implementation and [roadmap](ROADMAP.md). Preserve upstream notices and scientific credit; see [Citation and credits](https://thokas99.github.io/scindere/docs/about/citation/).
 
-Scindere is not currently publishable to crates.io. Do not change Cargo.toml publication settings or create releases as part of a routine code change.
+Releases are manual: CI neither publishes to crates.io nor creates GitHub releases. Do not do either as part of a routine code change. To publish, check with `cargo publish --dry-run --locked`, then run `cargo publish --locked`.

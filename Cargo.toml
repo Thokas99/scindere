@@ -6,12 +6,15 @@ rust-version = "1.89"
 description = "Resource-aware RNA splicing quantification for single-cell transcriptomics, written in Rust."
 license = "MIT AND BSD-2-Clause"
 authors = ["Thomas Sirchi (Thokas99)"]
-publish = false
 repository = "https://github.com/Thokas99/scindere"
-homepage = "https://github.com/Thokas99/scindere"
+homepage = "https://thokas99.github.io/scindere/"
 readme = "README.md"
 default-run = "scindere"
 autobins = false
+include = [
+    "/src/**/*.rs", "/tests/**/*.rs", "/examples/compact_evidence_bench.rs",
+    "/README.md", "/CHANGELOG.md", "/CITATION.cff", "/LICENSE", "/THIRD_PARTY_NOTICES.md",
+]
 keywords = ["bioinformatics", "single-cell", "rna-velocity", "rna-seq", "transcriptomics"]
 categories = ["science", "command-line-utilities"]
 

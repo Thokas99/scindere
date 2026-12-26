@@ -2,7 +2,7 @@
 title: Installation
 ---
 
-Scindere installs from its Git repository; it is not on crates.io.
+Scindere installs from crates.io.
 
 ## Requirements
 
@@ -11,13 +11,17 @@ Scindere installs from its Git repository; it is not on crates.io.
 
 HDF5, HTSlib and samtools are not needed.
 
-## Install from Git
+## Install
 
 ```sh
-cargo install --locked \
-  --branch main \
-  --git https://github.com/Thokas99/scindere
+cargo install --locked scindere
 scindere --version
+```
+
+The development version, from Git:
+
+```sh
+cargo install --locked --git https://github.com/Thokas99/scindere --branch main
 ```
 
 Or from a local checkout:
