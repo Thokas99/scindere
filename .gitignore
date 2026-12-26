@@ -1,77 +1,50 @@
-# Rust build artifacts
+# Build and docs output
 /target/
-# Documentation build environment
-/.venv-docs/
+/site/
 
-# IDE and editor state
-.vscode/
-.idea/
-*.iml
-*.swp
-*.swo
-*.orig
-*.DS_Store
-
-# Local agent context and planning notes
-.claude/
-CLAUDE.md
+# Editors, local tools and notes
+.*/
+!/.github/
 PRODUCT.md
 WATCHDOG.yml
-.superpowers/
-.hallmark/
-/.internal/planning/
-
-# Local tooling databases, caches and logs
-/.codegraph/
-/.gitnexus/
-/.cache/
+*.iml
+*.sw[op]
+*.orig
+.DS_Store
 __pycache__/
 *.py[cod]
-.venv*/
-/site/
-*.log
+/repomix-output.xml
 
-# Scindere output and recoverable work state
+# Local benchmarks, binaries and images
+/bench-local/
+/artifacts/
+*.sif
+
+# Scindere output and temporary files
 velocyto/
 *.h5ad
-*.loom
 *.jsonl
 *.partial
 *.counts/
 cellsorted_*
 *.sort.json
 *.sort.lock
-*.bam.sort-work/
+*.sort-work/
 
-# Local binaries, benchmark packages and generated repository snapshots
-/artifacts/
-/repomix-output.xml
-
-# Local Apptainer images
-*.sif
-
-# Reference annotations
-*.gtf
-*.gtf.gz
-*.mtx.gz
-
-# Bioinformatics data (large inputs and aligned outputs — never commit)
+# Sequencing data and annotations: never commit
 *.bam
 *.bai
 *.cram
 *.crai
 *.sam
-*.fastq
-*.fastq.gz
-*.fq
-*.fq.gz
+*.fastq*
+*.fq*
+*.gtf*
+*.mtx.gz
 
-# Profiling and coverage
-perf.data
-perf.data.old
-*.profraw
-*.profdata
+# Logs, profiling and coverage
+*.log
+*.prof*
+perf.data*
 flamegraph.svg
 lcov.info
-tarpaulin-report.html
-cobertura.xml

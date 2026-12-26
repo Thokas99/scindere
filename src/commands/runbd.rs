@@ -73,6 +73,11 @@ pub struct RunBdArgs {
     /// BAM tag for molecular identifiers (default: `MA`, the RSEC-adjusted UMI)
     #[arg(long)]
     pub ub_tag: Option<String>,
+    /// EXPERIMENTAL, not yet validated against BD output: count molecules of
+    /// different genes that share a cell and UMI separately. Without it they
+    /// are dropped
+    #[arg(long)]
+    pub experimental_gene_umi: bool,
     /// BAM tag marking a putative cell by its `T`/`x` value (default: `CN`).
     /// Pass an empty string to disable putative-cell filtering
     #[arg(long)]
@@ -122,8 +127,15 @@ pub fn runbd(args: RunBdArgs) -> anyhow::Result<()> {
                 .unwrap_or_else(|| "CN".to_string()),
         )
     };
+    anyhow::ensure!(
+        !args.experimental_gene_umi || args.logic != "SmartSeq2",
+        "--experimental-gene-umi does not support -l SmartSeq2, which has no UMIs and counts both strands of a read"
+    );
     let mut counting = args.counting.clone();
-    counting.count_threads = args.threads.unwrap_or(counting.count_threads);
+    counting.experimental_gene_umi = args.experimental_gene_umi;
+    // BD WTA reads are sense; other data only draws a warning.
+    counting.five_prime = Some(false);
+    counting.count_threads = args.threads.or(counting.count_threads);
     counting.count_memory_mb = args
         .memory
         .as_deref()

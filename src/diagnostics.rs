@@ -671,11 +671,17 @@ fn classification_settings(settings: &str) -> BTreeMap<String, serde_json::Value
         "umi_tag",
         "sample_tag",
     ];
+    // After the provenance list, so that older checkpoints simply lack it.
+    let five_prime = values.get(13).cloned();
+    // Only present when on.
+    let gene_umi = values.get(15).map(|_| serde_json::Value::Bool(true));
     values
         .into_iter()
         .skip(1)
         .take(names.len())
         .zip(names)
+        .chain(five_prime.map(|value| (value, "five_prime")))
+        .chain(gene_umi.map(|value| (value, "experimental_gene_umi")))
         .map(|(value, name)| (name.to_owned(), value))
         .collect()
 }

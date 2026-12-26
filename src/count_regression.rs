@@ -396,26 +396,24 @@ fn evidence_over_budget_retries_whole_barcode_groups_and_resumes_at_the_next_gro
             3,
             || 1024 * 1024,
             None,
-            |mut parts, _, _| {
-                assert_eq!(parts.len(), 1);
-                let (layers, keys) = parts.remove(0);
-                assert_eq!(keys.len(), 1);
-                complete_groups.push(keys.clone());
-                for (layer, array) in layers {
-                    complete_counts.insert((layer, keys[0].clone()), array.column(0).to_vec());
+            |parts, _, _| {
+                let mut group = Vec::new();
+                for (layers, keys) in parts {
+                    for (layer, array) in layers {
+                        for (column, key) in keys.iter().enumerate() {
+                            let counts = array.column(column).to_vec();
+                            complete_counts.insert((layer.clone(), key.clone()), counts);
+                        }
+                    }
+                    group.extend(keys);
                 }
+                complete_groups.push(group);
                 Ok(())
             },
         )
         .unwrap();
-    assert_eq!(
-        complete_groups,
-        vec![
-            vec!["|a".to_string()],
-            vec!["|b".to_string()],
-            vec!["|c".to_string()]
-        ]
-    );
+    // the three do not fit together, so the batch is closed after one barcode
+    assert_eq!(complete_groups, [vec!["|a"], vec!["|b", "|c"]]);
     for barcode in ["|a", "|b", "|c"] {
         assert_eq!(complete_counts[&("spliced".into(), barcode.into())], [150]);
         assert_eq!(complete_counts[&("unspliced".into(), barcode.into())], [0]);
@@ -480,6 +478,36 @@ fn evidence_over_budget_retries_whole_barcode_groups_and_resumes_at_the_next_gro
         assert_eq!(observed[&("unspliced".into(), barcode.into())], [0]);
         assert_eq!(observed[&("ambiguous".into(), barcode.into())], [0]);
     }
+}
+
+#[test]
+fn defaulted_workers_split_batches_like_one_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bam, gtf) = evidence_budget_fixture(dir.path());
+    let batches = |threads, retry| {
+        let mut c = counter(&gtf, &bam, "Default");
+        c.retry_one_worker = retry;
+        let mut batches = Vec::new();
+        c.count_stream_with_threads_and_diagnostics_with_budget(
+            &bam,
+            false,
+            100,
+            0,
+            1024 * 1024,
+            threads,
+            || 1024 * 1024,
+            None,
+            |parts, _, _| {
+                batches.push(parts.into_iter().flat_map(|p| p.1).collect::<Vec<_>>());
+                Ok(())
+            },
+        )
+        .unwrap();
+        batches
+    };
+    assert_eq!(batches(3, true), batches(1, false));
+    // the workers' shares are too small here, so the retry above was exercised
+    assert_ne!(batches(3, false), batches(1, false));
 }
 
 #[test]
@@ -713,7 +741,8 @@ fn cli_checkpoint_resume_and_output_only_without_inputs() {
     let original = crate::count_checkpoint::Checkpoint::open(&root).unwrap();
     assert!(original.manifest.complete());
     assert_eq!(original.manifest.rows().unwrap(), 3);
-    assert_eq!(original.manifest.batches.len(), 3);
+    // closed after one barcode, then the two that fit on two workers
+    assert_eq!(original.manifest.batches.len(), 2);
     let spliced = original
         .manifest
         .metadata
@@ -721,10 +750,12 @@ fn cli_checkpoint_resume_and_output_only_without_inputs() {
         .iter()
         .position(|layer| layer == "spliced")
         .unwrap();
-    for batch_index in 0..3 {
+    for (batch_index, keys) in [vec!["S1|a"], vec!["S1|b", "S1|c"]].iter().enumerate() {
         let batch = original.read_batch(batch_index).unwrap();
-        assert_eq!(batch.keys, [format!("S1|{}", ["a", "b", "c"][batch_index])]);
-        assert_eq!(batch.layers[spliced][0], [(0, 150)]);
+        assert_eq!(&batch.keys, keys);
+        assert!(batch.layers[spliced]
+            .iter()
+            .all(|row| row[..] == [(0, 150)]));
     }
     let n_batches = original.manifest.batches.len();
     let mut resume = args;
@@ -1009,7 +1040,6 @@ fn fresh_counter_resumes_second_bam_with_interleaved_samples() {
     c.sample_tag = Some("ST".into());
     let metadata = Metadata::from_counter(
         &c,
-        "".into(),
         vec![
             InputIdentity::read(&interleaved).unwrap(),
             InputIdentity::read(&interleaved).unwrap(),

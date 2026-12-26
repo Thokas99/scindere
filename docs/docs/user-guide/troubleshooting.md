@@ -50,4 +50,4 @@ A `cellsorted_` BAM without Scindere's sort record is in the way, for example on
 
 ## A count batch exceeds its budget
 
-If the molecule evidence of a batch does not fit, Scindere retries its barcodes one at a time. If the run still stops, lower `--cell-batch-size` or raise `--memory` (or the Slurm or container allocation). Committed batches are kept, so add `--resume-from`.
+Scindere closes a batch early when it would exceed the budget. It stops with `does not fit on its own` when a single barcode is too large: drop or raise `--memory`, or free or allocate more memory. Committed batches are kept, so add `--resume-from`.

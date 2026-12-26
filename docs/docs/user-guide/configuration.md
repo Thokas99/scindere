@@ -9,7 +9,7 @@ title: Command reference
 | `run` | `BAM... GTF` | Count a generic BAM |
 | `run10x` | `FOLDER GTF` | Count a Cell Ranger sample |
 | `runbd` (`run-bd`) | `SAMPLE GTF` | Count BD Rhapsody WTA |
-| `inspect` | `BAM` | Report tags, write nothing |
+| `inspect` | `BAM [GTF]` | Describe the BAM, warn, suggest the command. Writes nothing |
 | `write-output` | `CHECKPOINT_DIR` | Export a completed checkpoint |
 
 `-v, --verbose` enables debug logs on every command. In the tables below, "counting commands" means the first three.
@@ -41,13 +41,16 @@ Without `--sampleid` or `--output`, `run10x` uses the folder name and `runbd` us
 | `--cb-is-integer` | `run` | Read the cell barcode as an integer label |
 | `--putative-cell-tag TAG` | `run`, `runbd` | Count only reads with value `T`. `runbd` uses `CN`; pass `""` to disable |
 
-`inspect --reads N` sets how many reads it samples (default 10000).
+`inspect --reads N` sets roughly how many reads it samples (default 200000). Small files are read whole.
 
 ## Classification
 
 | Option | Commands | Effect |
 |---|---|---|
 | `-l, --logic NAME` | `run`, `run10x`, `runbd` | Classification rules, see below |
+| `--experimental-gene-umi` | `runbd` | Experimental. Count molecules of different genes that share a cell and UMI, which are otherwise dropped. [Details](../getting-started/supported-workflows.md#molecules-that-share-a-umi) |
+| `--five-prime` | `run`, `run10x` | Count as 10x 5' (SC5P-R2 or SC5P-PE) instead of detecting the strand |
+| `--forward-strand` | `run`, `run10x` | Count reads as sense (3', SC5P-R1) instead of detecting the strand |
 | `-U, --without-umi` | `run` | Count reads instead of molecules |
 | `-u, --umi-extension MODE` | `run` | Extend the UMI with `no` (default), `chr`, `Gene` or `<N>bp` |
 | `-M, --multimap` | `run`, `run10x` | Keep multi-mapping reads. Not recommended |
@@ -74,14 +77,18 @@ Without `--sampleid` or `--output`, `run10x` uses the folder name and `runbd` us
 
 The molecule filter applies only without a whitelist. `run10x` always has one, so it rejects `--min-molecules`. The number of dropped cells is `output_cells_filtered_low_counts` in the diagnostics report.
 
-Cell IDs are `sampleid:barcode`, or `sampleid_sample:barcode` with `--sample-tag`. If the whitelist carries a GEM-group suffix such as `-1`, the suffix is kept at the end. With `--no-sample-prefix`, export fails if two samples would share an ID.
+Cell IDs are `sampleid:barcode`, or `sampleid_sample:barcode` with `--sample-tag`. The barcode is the whole value of the cell tag, so `ACGT-1` and `ACGT-2` are two cells.
+
+In the `--bcfile` whitelist, `ACGT-1` matches only `ACGT-1`. A bare `ACGT` matches `ACGT` and `ACGT` with any numeric suffix; each stays a separate cell. A list with suffixes matches nothing in a BAM without them; strip the suffixes from the list for such a BAM. A list that matches no barcode in the BAM is an error. Per-well BAMs merged without renaming all carry `-1` and cannot be told apart, so count each on its own.
+
+With `--no-sample-prefix`, export fails if two samples would share an ID.
 
 ## Resources and recovery
 
 | Option | Commands | Effect |
 |---|---|---|
-| `--threads N` | `run`, `run10x`, `runbd` | Counting workers, default 1. Also `--count-threads` |
-| `--memory SIZE` | `run`, `run10x`, `runbd` | Counting estimate ceiling such as `32G` or `512M`, default 512 MiB. Also `--count-memory-mb MIB` |
+| `--threads N` | `run`, `run10x`, `runbd` | Counting workers, default the available CPUs, at most 2. Also `--count-threads` |
+| `--memory SIZE` | `run`, `run10x`, `runbd` | Counting estimate ceiling such as `32G` or `512M`; default none beyond the available memory. Also `--count-memory-mb MIB` |
 | `--cell-batch-size N` | `run`, `run10x`, `runbd` | Raw barcodes per batch, default 100 |
 | `--samtools-threads N` | counting commands | Sort workers, default 16, capped by available CPUs |
 | `--samtools-memory MIB` | counting commands | Memory per sort chunk, default 2048 MiB |
@@ -93,11 +100,11 @@ The `--samtools-*` names are historical. Sorting is built in and does not call s
 
 ### What the memory limit covers
 
-`--memory` caps an estimate of counting data: reads, molecule evidence, dense scratch arrays, cell keys and checkpoint conversion. It is **not** a limit on process memory. Annotation loading and runtime overhead come on top.
+By default counting may use the memory available to the job, less 15%. `--memory` lowers that ceiling. It caps an estimate of counting data: reads, molecule evidence, dense scratch arrays, cell keys and checkpoint conversion. It is **not** a limit on process memory. Annotation loading and runtime overhead come on top.
 
 Scindere also reads the available memory from Slurm, cgroup v2 or the host, reserves 15% and fits sorting, counting and export into the rest. Inactive file cache does not count as used cgroup memory. With no usable source it assumes 512 MiB.
 
-A barcode group is never split between batches. If one group exceeds the limit, the run stops and keeps the committed batches.
+A barcode group is never split between batches. A batch that would exceed the limit is closed earlier, so the run stops only when one barcode does not fit on its own; the error names it and the committed batches are kept. The estimate is deliberately high: it can be about twice the memory the data takes.
 
 Telemetry records `resource_budget` events with the source, reserve and capacity used. It does not change the counts.
 

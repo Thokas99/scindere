@@ -4,7 +4,9 @@ use anyhow::bail;
 use clap::Args;
 use std::path::Path;
 
-use crate::commands::run::{run_inner_with_options, with_telemetry, CountingOptions};
+use crate::commands::run::{
+    forced_strand, run_inner_with_options, with_telemetry, CountingOptions,
+};
 
 /// Arguments for the `run10x` subcommand.
 ///
@@ -37,7 +39,7 @@ pub struct Run10xArgs {
     /// Consider non-unique mappings (not recommended)
     #[arg(short = 'M', long, default_value_t = false)]
     pub multimap: bool,
-    /// Number of threads for samtools sort
+    /// Number of threads for the built-in Rust barcode sort
     #[arg(long, default_value_t = 16)]
     pub samtools_threads: usize,
     /// MB of memory per thread for samtools sort
@@ -60,6 +62,13 @@ pub struct Run10xArgs {
     /// (alias of `--count-memory-mb`)
     #[arg(long)]
     pub memory: Option<String>,
+    /// Count as 10x 5' (SC5P-R2 or SC5P-PE): reads are antisense to their transcript,
+    /// except the first mate of a pair. Detected from the reads and GTF by default
+    #[arg(long)]
+    pub five_prime: bool,
+    /// Count reads as sense to their transcript (3', SC5P-R1), whatever they look like
+    #[arg(long, conflicts_with = "five_prime")]
+    pub forward_strand: bool,
 }
 
 /// Parses a `--memory` value: a plain number is MiB, a `K`/`M`/`G`/`T` suffix
@@ -133,7 +142,8 @@ pub fn run10x(args: Run10xArgs) -> anyhow::Result<()> {
     };
 
     let mut counting = args.counting.clone();
-    counting.count_threads = args.threads.unwrap_or(counting.count_threads);
+    counting.five_prime = forced_strand(args.five_prime, args.forward_strand);
+    counting.count_threads = args.threads.or(counting.count_threads);
     counting.count_memory_mb = args
         .memory
         .as_deref()

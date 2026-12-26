@@ -76,7 +76,7 @@ impl FeatureIndex {
         for segment in &read.segments {
             let mut segment_matchtype: u8 = 0;
             let mut i = *cursor;
-            while i < self.maxiidx && self.ivls[i].doesnt_start_after(*segment) {
+            while i < self.ivls.len() && self.ivls[i].doesnt_start_after(*segment) {
                 let mut matchtype: u8 = 0;
                 if self.ivls[i].contains(*segment, MIN_FLANK) {
                     matchtype = MATCH_INSIDE;
@@ -110,7 +110,7 @@ impl FeatureIndex {
 
         for (_n_seg, segment) in read.segments.iter().enumerate() {
             let mut i = self.iidx;
-            while i < self.maxiidx && self.ivls[i].doesnt_start_after(*segment) {
+            while i < self.ivls.len() && self.ivls[i].doesnt_start_after(*segment) {
                 if self.ivls[i].kind == b'i' {
                     // Check end_overlaps_with_part_of: intron end overlaps segment -> downstream exon
                     let end_overlaps = self.ivls[i].end_overlaps_with_part_of(*segment, MIN_FLANK);
@@ -205,7 +205,7 @@ impl FeatureIndex {
         let mut hits: Vec<(usize, usize, (i64, i64))> = Vec::new();
         for segment in read.segments.iter() {
             let mut i = *cursor;
-            while i < self.maxiidx && self.ivls[i].doesnt_start_after(*segment) {
+            while i < self.ivls.len() && self.ivls[i].doesnt_start_after(*segment) {
                 let seg_len = segment.1 - segment.0;
                 if self.ivls[i].intersects(*segment, MIN_FLANK) && seg_len > MIN_FLANK {
                     if let Some(transcript_idx) = self.ivls[i].transcript_model_idx {
@@ -218,12 +218,27 @@ impl FeatureIndex {
 
         // stable: hits of one transcript stay in segment, then interval order
         hits.sort_by_key(|hit| hit.0);
-        let transcripts = || hits.chunk_by(|a, b| a.0 == b.0);
-        let max_n_segments = transcripts().map(<[_]>::len).max().unwrap_or(0);
         let spliced = read.is_spliced();
+        // A spliced alignment cannot overlap an intron of the transcript it comes from
+        // (as in STARsolo); drop those first so they cannot win on the number of hits.
+        let transcripts = || {
+            hits.chunk_by(|a, b| a.0 == b.0)
+                .filter(|run| !(spliced && run.iter().any(|&(_, i, _)| self.ivls[i].kind == b'i')))
+        };
+        // Keep the transcripts that explain the most aligned bases. Counting hits instead
+        // (velocyto) lets one that splits a block into exon + intron beat a plain exon.
+        let explained = |run: &[(usize, usize, (i64, i64))]| -> i64 {
+            run.iter()
+                .map(|&(_, i, (start, end))| {
+                    end.min(self.ivls[i].end) - start.max(self.ivls[i].start) + 1
+                })
+                .sum()
+        };
+        // Overhangs up to MIN_FLANK are not hits, so allow that much.
+        let best = transcripts().map(explained).max().unwrap_or(0);
         let mut mapping_record = Vec::with_capacity(hits.len());
         for run in transcripts().filter(|run| {
-            run.len() == max_n_segments
+            explained(run) + MIN_FLANK >= best
                 && run.iter().all(|&(_, i, segment)| {
                     SegmentMatch::skip_makes_sense_for(segment, spliced, &self.ivls[i])
                 })
@@ -259,8 +274,6 @@ mod tests {
 
     #[test]
     fn test_feature_index_has_ivls_enclosing() {
-        // Two features needed: the inner loop runs while i < maxiidx (faithful Python translation),
-        // so the first element is only processed when maxiidx >= 1.
         let f1 = Feature::new(100, 500, b'e', 1, Some(0));
         let f2 = Feature::new(600, 800, b'e', 2, Some(0));
         let mut fidx = FeatureIndex::new(vec![f1, f2]);
@@ -273,6 +286,14 @@ mod tests {
         // Segment outside both features: should return false
         let read_outside = make_read(900, vec![(900, 1000)], false);
         assert!(!fidx.has_ivls_enclosing(&read_outside));
+    }
+
+    #[test]
+    fn the_last_interval_is_matched() {
+        let mut fidx = FeatureIndex::new(vec![Feature::new(100, 500, b'e', 1, Some(0))]);
+        let read = make_read(200, vec![(200, 300)], false);
+        assert!(fidx.has_ivls_enclosing(&read));
+        assert_eq!(fidx.find_overlapping_ivls(&read).len(), 1);
     }
 
     #[test]

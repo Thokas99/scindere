@@ -70,7 +70,6 @@ fn default_sample_prefix() -> bool {
 impl Metadata {
     pub fn from_counter(
         counter: &crate::counter::ExInCounter,
-        gem: String,
         inputs: Vec<InputIdentity>,
         settings: String,
     ) -> Result<Self> {
@@ -97,7 +96,8 @@ impl Metadata {
         layers.sort();
         Ok(Self {
             sample: counter.sampleid.clone(),
-            gem,
+            // Barcodes keep their own suffix now; only older checkpoints set this.
+            gem: String::new(),
             // Unused since Loom output was removed; kept so the format is unchanged.
             dtype: "uint32".into(),
             sample_prefix: counter.sample_prefix,

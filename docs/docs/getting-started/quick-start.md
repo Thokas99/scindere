@@ -17,28 +17,30 @@ gunzip -k genes.gtf.gz
 
 ## 1. Inspect the BAM
 
-`inspect` samples the BAM and writes no files.
+`inspect` reads a sample from across the whole BAM and writes no files. Add your GTF to check its contig names and the read strand.
 
 ```sh
-scindere inspect sample.bam
+scindere inspect sample.bam genes.gtf
 ```
 
-For a 10x-style BAM the report looks like this:
+It reports the file, the reads, the tags, the genes and a verdict. The verdict for a 10x 3' BAM looks like this:
 
 ```text
-file: sample.bam
-technology: 10x_genomics
-cell-barcode tag: CB (360 reads)
-umi tag: UB (360 reads)
-integer cell labels: false
-putative cells: 0/0 reads with CN=T
-sample-tagged reads: 0 (use --sample-tag only for multi-sample BAMs)
-barcoded reads: 360
+VERDICT
+  10x Genomics (Cell Ranger), human GRCh38
+  single-end 90 bp, reads match the gene strand (like 10x 3')
+  No problems found.
+
+  Run:
+    scindere run sample.bam genes.gtf --cb-tag CB --ub-tag UB \
+      --sampleid sample --outputfolder results
+  Have a list of real cells? Add: --bcfile barcodes.tsv
 ```
 
-- `technology` is a guess. `10x_genomics` means barcoded reads without BD's `CN=T`.
-- For BD Rhapsody (`bd_rhapsody`), use [`runbd`](supported-workflows.md#bd-rhapsody-wta).
-- Use `--sample-tag` only when `sample-tagged reads` is above 0 and the BAM holds several samples.
+- Read every line marked `!!` before counting. Each names something that would spoil the run.
+- `TAGS` shows the share of mapped reads that carry each tag. Counting needs a cell-barcode tag and a UMI tag.
+- Percentages come from a sample. With a `.bai` index next to the BAM, the read count and the mapped share are exact.
+- For BD Rhapsody, the command shown is [`runbd`](supported-workflows.md#bd-rhapsody-wta).
 
 ## 2. Count
 
@@ -53,6 +55,17 @@ scindere run sample.bam genes.gtf \
 !!! warning "Scindere writes next to your input BAM"
 
     Before counting, `run` writes a barcode-sorted copy, `cellsorted_sample.bam`, with `cellsorted_sample.bam.sort.json` and `cellsorted_sample.bam.sort.lock`. You need write access to that folder and disk space for the copy and for temporary sort files. Keep them until the run completes. A later run reuses them.
+
+### Strand: 3' or 5'
+
+`run` and `run10x` work out the strand before counting, from a sample of the BAM and the exons in your GTF. 10x 3' reads are sense to their gene; 10x 5' reads are antisense, except the first mate of a pair. The log states the shares and the choice:
+
+```text
+Read strand against the GTF: 4.4 % sense, 95.6 % antisense of 133247 sampled reads in exons
+Counting reads as antisense (10x 5')
+```
+
+It needs at least 50 sampled reads in exons and at least 70 % of them one way. Otherwise it warns and counts reads as sense. `--five-prime` or `--forward-strand` sets the strand yourself, which is advised for a BAM cut down to a few genes. `runbd` always counts sense and warns if the reads disagree. `SmartSeq2` logic is unstranded and skips the check.
 
 Always set `--sampleid` and `--outputfolder`. Without them, output goes to `velocyto/` beside the BAM, under the BAM name plus a random five-character suffix.
 

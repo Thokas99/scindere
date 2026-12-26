@@ -145,7 +145,13 @@ fn read_at(position: u32, cigar: &str) -> String {
 
 /// Runs `-c` over `bams` and returns one layer's total from the diagnostics.
 #[cfg(feature = "bam")]
-fn layer_total(dir: &std::path::Path, bams: &[&str], logic: &str, layer: &str) -> u64 {
+fn layer_total(
+    dir: &std::path::Path,
+    bams: &[&str],
+    logic: &str,
+    layer: &str,
+    extra: &[&str],
+) -> u64 {
     let out = tempfile::tempdir_in(dir).unwrap();
     let h5ad = out.path().join("out.h5ad");
     let mut args = vec!["run", "-c"];
@@ -161,6 +167,7 @@ fn layer_total(dir: &std::path::Path, bams: &[&str], logic: &str, layer: &str) -
         "--output",
         h5ad.to_str().unwrap(),
     ]);
+    args.extend(extra);
     succeeds(dir, &args);
     let report = std::fs::read_to_string(out.path().join("out.diagnostics.json")).unwrap();
     let key = format!("\"{layer}\": ");
@@ -185,7 +192,8 @@ fn intron_validation_does_not_depend_on_bam_order() {
     write_bam(&dir.path().join("late.bam"), &read_at(450, "20M"));
     // Spans the first exon-intron boundary, which validates that intron.
     write_bam(&dir.path().join("span.bam"), &read_at(190, "20M"));
-    let total = |bams: &[&str]| layer_total(dir.path(), bams, "ValidatedIntrons10X", "unspliced");
+    let total =
+        |bams: &[&str]| layer_total(dir.path(), bams, "ValidatedIntrons10X", "unspliced", &[]);
     let forward = total(&["span.bam", "late.bam"]);
     assert!(forward > 0);
     assert_eq!(total(&["late.bam", "span.bam"]), forward);
@@ -199,9 +207,236 @@ fn sequence_match_and_mismatch_cigars_count_like_m() {
     // No single run is longer than the 5 bp flank: only joined runs can map.
     write_bam(&dir.path().join("eqx.bam"), &read_at(120, "4=1X4=1X4=1X4="));
     assert_eq!(
-        layer_total(dir.path(), &["eqx.bam"], "Default", "spliced"),
+        layer_total(dir.path(), &["eqx.bam"], "Default", "spliced", &[]),
         1
     );
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn a_junction_read_cannot_support_a_transcript_that_reads_it_as_intron() {
+    let dir = tempfile::tempdir().unwrap();
+    // T2 has an intron (61-203) where T1 has its first exon.
+    let gtf: String = [
+        ("T1", 100, 199, 1),
+        ("T1", 300, 399, 2),
+        ("T2", 50, 60, 1),
+        ("T2", 204, 240, 2),
+        ("T2", 300, 399, 3),
+    ]
+    .iter()
+    .map(|(t, start, end, n)| {
+        format!("chr1\ttest\texon\t{start}\t{end}\t.\t+\t.\tgene_id \"G1\"; transcript_id \"{t}\"; exon_number \"{n}\";\n")
+    })
+    .collect();
+    std::fs::write(dir.path().join("genes.gtf"), gtf).unwrap();
+    std::fs::write(
+        dir.path().join("mask.gtf"),
+        "chr1\ttest\texon\t800\t900\t.\t+\t.\tgene_id \"R\";\n",
+    )
+    .unwrap();
+    // RPL36-like: the first block ends 4 bp before T2's intron does.
+    write_bam(&dir.path().join("rpl36.bam"), &read_at(180, "20M100N20M"));
+    write_bam(&dir.path().join("plain.bam"), &read_at(120, "20M"));
+    // Unannotated acceptor inside T1's intron: no transcript is left.
+    write_bam(&dir.path().join("novel.bam"), &read_at(180, "20M80N20M"));
+    let layers = |bam: &str, logic: &str, extra: &[&str]| {
+        ["spliced", "unspliced", "ambiguous"]
+            .map(|layer| layer_total(dir.path(), &[bam], logic, layer, extra))
+    };
+    for logic in [
+        "Default",
+        "Intermediate10X",
+        "ValidatedIntrons10X",
+        "Stricter10X",
+        "ObservedSpanning10X",
+        "Discordant10X",
+        "SmartSeq2",
+    ] {
+        assert_eq!(layers("rpl36.bam", logic, &[]), [1, 0, 0], "{logic}");
+        assert_eq!(layers("novel.bam", logic, &[]), [0, 0, 0], "{logic}");
+    }
+    assert_eq!(
+        layers("rpl36.bam", "Default", &["-m", "mask.gtf"]),
+        [1, 0, 0]
+    );
+    // Unspliced reads are untouched: exon in T1, intron in T2.
+    assert_eq!(layers("plain.bam", "Default", &[]), [0, 0, 1]);
+    write_bam(
+        &dir.path().join("reverse.bam"),
+        &read_at(180, "20M100N20M").replacen("\t0\t", "\t16\t", 1),
+    );
+    assert_eq!(
+        layers("reverse.bam", "Default", &["--five-prime"]),
+        [1, 0, 0]
+    );
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn a_transcript_does_not_win_by_splitting_a_read_into_more_hits() {
+    let dir = tempfile::tempdir().unwrap();
+    // T1 is exonic where T2 has an exon edge; T3 starts where T1's second exon does.
+    let gtf: String = [
+        ("T1", 100, 199, 1),
+        ("T1", 300, 399, 2),
+        ("T2", 100, 160, 1),
+        ("T2", 240, 260, 2),
+        ("T3", 300, 450, 1),
+    ]
+    .iter()
+    .map(|(t, start, end, n)| {
+        format!("chr1\ttest\texon\t{start}\t{end}\t.\t+\t.\tgene_id \"G1\"; transcript_id \"{t}\"; exon_number \"{n}\";\n")
+    })
+    .collect();
+    std::fs::write(dir.path().join("genes.gtf"), gtf).unwrap();
+    let crossing = read_at(140, "41M"); // exonic in T1, over T2's exon edge
+    let bam = |name: &str, reads: String| write_bam(&dir.path().join(name), &reads);
+    bam("exonic.bam", crossing.clone());
+    // These two used to leave no transcript common to both reads.
+    bam(
+        "junction.bam",
+        crossing.clone() + &read_at(180, "20M100N20M"),
+    );
+    bam("emptied.bam", crossing + &read_at(320, "20M"));
+    bam("spanning.bam", read_at(280, "41M")); // T1's intron into its exon
+    for logic in [
+        "Default",
+        "Intermediate10X",
+        "ValidatedIntrons10X",
+        "Stricter10X",
+        "ObservedSpanning10X",
+        "Discordant10X",
+        "SmartSeq2",
+    ] {
+        let layer = |bam: &str, layer: &str| layer_total(dir.path(), &[bam], logic, layer, &[]);
+        for name in ["exonic.bam", "junction.bam", "emptied.bam"] {
+            assert_eq!(layer(name, "spliced"), 1, "{logic} {name}");
+        }
+        let spanning = if logic == "SmartSeq2" {
+            "spanning"
+        } else {
+            "unspliced"
+        };
+        assert_eq!(layer("spanning.bam", spanning), 1, "{logic}");
+    }
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn five_prime_flips_every_read_but_the_first_mate() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("genes.gtf"), GTF).unwrap();
+    let five = ["--five-prime"];
+    let flagged = |position, cigar, flag: u16| {
+        read_at(position, cigar).replacen("\t0\t", &format!("\t{flag}\t"), 1)
+    };
+    // flag, default count, 5' count on a `+` gene
+    for (flag, three, fifth) in [
+        (0, 1, 0),   // unpaired
+        (16, 0, 1),  // unpaired, reverse
+        (99, 1, 1),  // first mate, forward
+        (83, 0, 0),  // first mate, reverse
+        (163, 1, 0), // second mate, forward
+        (147, 0, 1), // second mate, reverse
+    ] {
+        write_bam(&dir.path().join("r.bam"), &flagged(120, "30M", flag));
+        let spliced =
+            |extra: &[&str]| layer_total(dir.path(), &["r.bam"], "Default", "spliced", extra);
+        assert_eq!(
+            (spliced(&[]), spliced(&five)),
+            (three, fifth),
+            "flag {flag}"
+        );
+    }
+
+    // Intron validation follows the same strand: this read spans a boundary.
+    write_bam(&dir.path().join("span.bam"), &flagged(190, "20M", 16));
+    let logic = "ValidatedIntrons10X";
+    let unspliced = layer_total(dir.path(), &["span.bam"], logic, "unspliced", &five);
+    assert_eq!(unspliced, 1);
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn five_prime_is_recorded_and_cannot_be_mixed_on_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("genes.gtf"), GTF).unwrap();
+    write_bam(&dir.path().join("r.bam"), &read_at(120, "30M"));
+    let run = |name: &str, checkpoint: &str, extra: &[&str]| {
+        let at = format!("ck-{name}");
+        let out = format!("{name}.h5ad");
+        let mut args = vec!["run", "-c", "r.bam", "genes.gtf", "--ub-tag", "MA"];
+        args.extend(["--min-molecules", "0", "--output", &out, checkpoint, &at]);
+        args.extend(extra);
+        scindere(dir.path(), &args).status.success()
+    };
+    for (name, flags, other) in [
+        ("three", &[][..], &["--five-prime"][..]),
+        ("five", &["--five-prime"][..], &[][..]),
+    ] {
+        assert!(run(name, "--checkpoint-dir", flags));
+        let file = hdf5::File::open(dir.path().join(format!("{name}.h5ad"))).unwrap();
+        let uns = |key: &str| {
+            let data = file.dataset(&format!("uns/scindere/{key}")).unwrap();
+            let values = data.read_raw::<hdf5::types::VarLenUnicode>().unwrap();
+            values[0].to_string()
+        };
+        assert_eq!(uns("classification_mode"), "Default");
+        let five = format!("\"five_prime\":{}", !flags.is_empty());
+        assert!(uns("classification_settings_json").contains(&five));
+        assert!(!run(name, "--resume-from", other), "{name} mixed modes");
+    }
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn strand_is_detected_from_the_reads_and_the_gtf() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("genes.gtf"), GTF).unwrap();
+    // flags of 120 exon reads on a `+` gene, extra arguments, counted as 5'
+    for (name, flags, extra, five) in [
+        ("3'", &[0][..], &[][..], false),
+        ("5' R2", &[16], &[], true),
+        ("5' paired", &[99, 147], &[], true),
+        ("mixed", &[0, 16], &[], false),
+        ("forced forward", &[16], &["--forward-strand"], false),
+    ] {
+        let reads: String = (0..120)
+            .map(|i| {
+                let flag = format!("\t{}\t", flags[i % flags.len()]);
+                read_at(120, "30M").replacen("\t0\t", &flag, 1)
+            })
+            .collect();
+        write_bam(&dir.path().join("r.bam"), &reads);
+        let mut args = vec!["run", "-c", "r.bam", "genes.gtf", "--ub-tag", "MA"];
+        let out = format!("{name}.h5ad");
+        args.extend(["--min-molecules", "0", "--output", &out]);
+        args.extend(extra);
+        let run = scindere(dir.path(), &args);
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{name}: {log}");
+        let strand = if five { "antisense" } else { "sense" };
+        assert!(
+            log.contains(&format!("Counting reads as {strand} (")),
+            "{name}: {log}"
+        );
+        assert_eq!(log.contains("Strand unclear"), name == "mixed", "{log}");
+        let disagrees = log.contains("but the reads look");
+        assert_eq!(disagrees, name == "forced forward", "{log}");
+    }
+}
+
+#[test]
+fn five_prime_is_offered_by_run_and_run10x_only() {
+    for (command, offered) in [("run", true), ("run10x", true), ("runbd", false)] {
+        let output = Command::new(env!("CARGO_BIN_EXE_scindere"))
+            .args([command, "--help"])
+            .output()
+            .unwrap();
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(help.contains("--five-prime"), offered, "{command}");
+    }
 }
 
 /// A BD MEX archive holding only the stored `barcodes.tsv` local entry.
@@ -326,6 +561,267 @@ fn runbd_finds_the_whitelist_beside_a_bare_bam_name() {
 
 #[cfg(feature = "bam")]
 #[test]
+fn runbd_reads_cell_labels_as_integers_or_decimal_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("genes.gtf"), GTF).unwrap();
+    // The whitelist run also takes both labels through the whitelist check and
+    // intron validation; `x1` and `07` are not labels and count nothing.
+    write_mex_zip(dir.path(), "7\n8\n");
+    let read = |tag: &str, umi: &str| {
+        format!("r\t0\tchr1\t120\t255\t20M\t*\t0\t0\t*\t*\t{tag}\tMA:Z:{umi}\tCN:Z:T\tNH:i:1\n")
+    };
+    let sam: String = [
+        ("CB:i:7", "AAAA"),
+        ("CB:Z:7", "CCCC"),
+        ("CB:Z:8", "AAAA"),
+        ("CB:Z:x1", "AAAA"),
+        ("CB:Z:07", "GGGG"),
+    ]
+    .iter()
+    .map(|(tag, umi)| read(tag, umi))
+    .collect();
+    write_bam(&dir.path().join("sample_Bioproduct.bam"), &sam);
+    succeeds(
+        dir.path(),
+        &[
+            "runbd",
+            "sample_Bioproduct.bam",
+            "genes.gtf",
+            "--output",
+            "out.h5ad",
+        ],
+    );
+    let file = hdf5::File::open(dir.path().join("out.h5ad")).unwrap();
+    let ids = file.dataset("obs/_index").unwrap();
+    let ids = ids.read_raw::<hdf5::types::VarLenUnicode>().unwrap();
+    let ids: Vec<&str> = ids.iter().map(|id| id.as_str()).collect();
+    assert_eq!(ids, ["out:7", "out:8"]);
+    let spliced = file.dataset("layers/spliced/data").unwrap();
+    assert_eq!(spliced.read_raw::<u32>().unwrap().iter().sum::<u32>(), 3);
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn runbd_fails_when_every_read_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("genes.gtf"), GTF).unwrap();
+    write_bam(
+        &dir.path().join("sample_Bioproduct.bam"),
+        "r\t0\tchr1\t120\t255\t20M\t*\t0\t0\t*\t*\tCB:Z:x1\tMA:Z:AAAA\tCN:Z:T\tNH:i:1\n",
+    );
+    let stderr = fails(
+        dir.path(),
+        &[
+            "runbd",
+            "sample_Bioproduct.bam",
+            "genes.gtf",
+            "--output",
+            "out.h5ad",
+        ],
+    );
+    assert!(stderr.contains("every read was rejected"), "{stderr}");
+    assert!(!dir.path().join("out.h5ad").exists());
+}
+
+/// Spliced counts per `(cell, gene)` of an H5AD.
+#[cfg(feature = "bam")]
+fn spliced_by_gene(path: &std::path::Path) -> Vec<(String, String, u32)> {
+    let file = hdf5::File::open(path).unwrap();
+    let text = |name: &str| -> Vec<String> {
+        let values = file.dataset(name).unwrap();
+        let values = values.read_raw::<hdf5::types::VarLenUnicode>().unwrap();
+        values.iter().map(|v| v.to_string()).collect()
+    };
+    let (cells, genes) = (text("obs/_index"), text("var/Accession"));
+    let ints = |name: &str| -> Vec<usize> {
+        let data = file.dataset(&format!("layers/spliced/{name}")).unwrap();
+        data.read_raw::<u64>()
+            .unwrap()
+            .into_iter()
+            .map(|v| v as usize)
+            .collect()
+    };
+    let (indptr, indices, data) = (ints("indptr"), ints("indices"), ints("data"));
+    let mut counts = Vec::new();
+    for (row, cell) in cells.iter().enumerate() {
+        for k in indptr[row]..indptr[row + 1] {
+            counts.push((cell.clone(), genes[indices[k]].clone(), data[k] as u32));
+        }
+    }
+    counts
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn experimental_gene_umi_splits_only_molecules_of_different_genes() {
+    let dir = tempfile::tempdir().unwrap();
+    // G1 (two transcripts that differ in their second exon), G2, and G3 over G2's exon.
+    let exon = |gene: &str, tr: &str, start: u32, n: u32| {
+        format!(
+            "chr1\ttest\texon\t{start}\t{}\t.\t+\t.\tgene_id \"{gene}\"; transcript_id \"{tr}\"; exon_number \"{n}\";\n",
+            start + 99
+        )
+    };
+    let gtf = [
+        exon("G1", "T1", 100, 1),
+        exon("G1", "T1", 300, 2),
+        exon("G1", "T1b", 100, 1),
+        exon("G1", "T1b", 500, 2),
+        exon("G2", "T2", 700, 1),
+        exon("G2", "T2", 900, 2),
+        exon("G3", "T3", 780, 1),
+        exon("G3", "T3", 1100, 2),
+    ]
+    .concat();
+    std::fs::write(dir.path().join("genes.gtf"), gtf).unwrap();
+    let read = |sample: u32, umi: &str, pos: u32| {
+        format!("r\t0\tchr1\t{pos}\t255\t20M\t*\t0\t0\t*\t*\tCB:i:1\tST:Z:{sample}\tMA:Z:{umi}\tCN:Z:T\tNH:i:1\n")
+    };
+    let sam = [
+        // a collision: one molecule of G1 and one of G2, two reads each
+        read(1, "AAAA", 120),
+        read(1, "AAAA", 130),
+        read(1, "AAAA", 720),
+        read(1, "AAAA", 730),
+        // one molecule with conflicting isoforms of G1: still dropped, not split
+        read(1, "CCCC", 320),
+        read(1, "CCCC", 520),
+        // a G2 molecule and a G3 one (spliced), then a read compatible with
+        // both genes: they are one molecule with no common transcript
+        read(1, "GGGG", 720),
+        read(1, "GGGG", 870).replace("20M", "10M220N10M"),
+        read(1, "GGGG", 920),
+        // the same UMI in another sample is its own molecule
+        read(2, "AAAA", 120),
+    ]
+    .concat();
+    write_bam(&dir.path().join("sample_Bioproduct.bam"), &sam);
+    let run = |name: &str, extra: &[&str]| {
+        let out = format!("{name}.h5ad");
+        let mut args = vec!["runbd", "sample_Bioproduct.bam", "genes.gtf"];
+        args.extend([
+            "--sample-tag",
+            "ST",
+            "--min-molecules",
+            "0",
+            "--output",
+            &out,
+        ]);
+        args.extend(extra);
+        succeeds(dir.path(), &args);
+        spliced_by_gene(&dir.path().join(&out))
+    };
+    let row = |sample: u32, gene: &str| (format!("out_{sample}:1"), gene.to_string(), 1);
+    let flag = "--experimental-gene-umi";
+    let split = run("out", &[flag]);
+    assert_eq!(split, [row(1, "G1"), row(1, "G2"), row(2, "G1")]);
+    // A changed BAM needs its sorted copy and checkpoint gone.
+    let replace_bam = |sam: &str| {
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => std::fs::remove_dir_all(path).unwrap(),
+                false if !path.ends_with("genes.gtf") => std::fs::remove_file(path).unwrap(),
+                false => {}
+            }
+        }
+        write_bam(&dir.path().join("sample_Bioproduct.bam"), sam);
+    };
+    replace_bam(&sam.replace(&read(1, "GGGG", 920), ""));
+    let apart = run("out", &[flag]);
+    assert!(
+        apart.contains(&row(1, "G3")) && apart.len() == 4,
+        "{apart:?}"
+    );
+    replace_bam(&sam);
+    assert_eq!(run("out", &[flag]), split);
+    std::fs::remove_file(dir.path().join("out.h5ad")).unwrap();
+    // The same result at another batch size, thread count and budget, and on resume.
+    let resumed = [
+        flag,
+        "--resume-from",
+        "out.counts",
+        "--cell-batch-size",
+        "1",
+        "--threads",
+        "4",
+        "--memory",
+        "64",
+    ];
+    assert_eq!(run("out", &resumed), split);
+    let file = hdf5::File::open(dir.path().join("out.h5ad")).unwrap();
+    let settings = file
+        .dataset("uns/scindere/classification_settings_json")
+        .unwrap();
+    let settings = settings.read_raw::<hdf5::types::VarLenUnicode>().unwrap();
+    assert!(settings[0].contains("\"experimental_gene_umi\":true"));
+    // Without the flag the collision is lost, and the checkpoints do not mix.
+    std::fs::remove_file(dir.path().join("out.h5ad")).unwrap();
+    let stderr = fails(
+        dir.path(),
+        &[
+            "runbd",
+            "sample_Bioproduct.bam",
+            "genes.gtf",
+            "--sample-tag",
+            "ST",
+            "--output",
+            "out.h5ad",
+            "--resume-from",
+            "out.counts",
+        ],
+    );
+    assert!(
+        stderr.contains("settings") || stderr.contains("match"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(dir.path().join("out.counts")).unwrap();
+    assert_eq!(run("out", &[]), [row(2, "G1")]);
+    // Every logic with UMIs takes the flag and splits the collision the same way.
+    for logic in [
+        "Permissive10X",
+        "Intermediate10X",
+        "ValidatedIntrons10X",
+        "Stricter10X",
+        "ObservedSpanning10X",
+        "Discordant10X",
+    ] {
+        std::fs::remove_dir_all(dir.path().join("out.counts")).unwrap();
+        std::fs::remove_file(dir.path().join("out.h5ad")).unwrap();
+        assert_eq!(run("out", &[flag, "-l", logic]), split, "{logic}");
+    }
+    let stderr = fails(
+        dir.path(),
+        &[
+            "runbd",
+            "sample_Bioproduct.bam",
+            "genes.gtf",
+            flag,
+            "-l",
+            "SmartSeq2",
+        ],
+    );
+    assert!(stderr.contains("SmartSeq2"), "{stderr}");
+}
+
+#[test]
+fn experimental_gene_umi_is_offered_by_runbd_only() {
+    for (command, offered) in [("run", false), ("run10x", false), ("runbd", true)] {
+        let output = Command::new(env!("CARGO_BIN_EXE_scindere"))
+            .args([command, "--help"])
+            .output()
+            .unwrap();
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            help.contains("--experimental-gene-umi"),
+            offered,
+            "{command}"
+        );
+    }
+}
+
+#[cfg(feature = "bam")]
+#[test]
 fn run10x_and_runbd_resume_from_their_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     write_inputs(dir.path(), "sample_Bioproduct.bam");
@@ -333,7 +829,11 @@ fn run10x_and_runbd_resume_from_their_checkpoint() {
     let outs = dir.path().join("cr/outs");
     std::fs::create_dir_all(outs.join("filtered_gene_bc_matrices/g")).unwrap();
     std::fs::write(outs.join("filtered_gene_bc_matrices/g/barcodes.tsv"), "1\n").unwrap();
-    write_inputs(&outs, "possorted_genome_bam.bam");
+    // Cell Ranger writes `CB` as a string.
+    write_bam(
+        &outs.join("possorted_genome_bam.bam"),
+        "r\t0\tchr1\t120\t255\t20M\t*\t0\t0\t*\t*\tCB:Z:1\tMA:Z:AAAA\tNH:i:1\n",
+    );
     let xf = |command: &str| -> Vec<String> {
         match command {
             "runbd" => vec!["runbd".into(), "sample_Bioproduct.bam".into()],
@@ -345,7 +845,7 @@ fn run10x_and_runbd_resume_from_their_checkpoint() {
         args.extend(["genes.gtf", "--output"].map(String::from));
         args.push(format!("{command}.h5ad"));
         if command == "run10x" {
-            // The fixture carries BD-style integer barcodes and `MA` UMIs.
+            // The fixture carries `MA` UMIs.
             args.extend(["--cb-tag", "CB", "--ub-tag", "MA"].map(String::from));
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -561,4 +1061,258 @@ fn dropest_and_smartseq2_subcommands_are_gone() {
             "{command}: {stderr}"
         );
     }
+}
+
+/// Cell IDs and the spliced+unspliced+ambiguous total of one `run`.
+#[cfg(feature = "bam")]
+fn cells_and_total(dir: &std::path::Path, extra: &[&str]) -> (Vec<String>, u32) {
+    let out = tempfile::tempdir_in(dir).unwrap();
+    let h5ad = out.path().join("s.h5ad");
+    let mut args = vec!["run", "w.bam", "genes.gtf", "--min-molecules", "0"];
+    args.extend(["--output", h5ad.to_str().unwrap()]);
+    args.extend(extra);
+    succeeds(dir, &args);
+    let file = hdf5::File::open(h5ad).unwrap();
+    let mut ids: Vec<String> = file
+        .dataset("obs/_index")
+        .unwrap()
+        .read_raw::<hdf5::types::VarLenUnicode>()
+        .unwrap()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    ids.sort();
+    let total = ["spliced", "unspliced", "ambiguous"]
+        .iter()
+        .flat_map(|layer| {
+            let data = file.dataset(&format!("layers/{layer}/data")).unwrap();
+            data.read_raw::<u32>().unwrap()
+        })
+        .sum();
+    (ids, total)
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn gem_wells_that_share_a_barcode_stay_separate_cells() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    std::fs::write(path.join("genes.gtf"), GTF).unwrap();
+    // The same barcode and UMI in wells 1 and 2, and a hyphen that is no GEM suffix.
+    let read = |cb: &str| {
+        format!("r\t0\tchr1\t120\t255\t20M\t*\t0\t0\t*\t*\tCB:Z:{cb}\tUB:Z:TTTT\tNH:i:1\n")
+    };
+    write_bam(
+        &path.join("w.bam"),
+        &["AAAA-1", "AAAA-2", "AAAA-CC"].map(read).concat(),
+    );
+    let run = |whitelist: Option<&str>| match whitelist {
+        Some(text) => {
+            std::fs::write(path.join("bc.tsv"), text).unwrap();
+            cells_and_total(path, &["-b", "bc.tsv"])
+        }
+        None => cells_and_total(path, &[]),
+    };
+    let expect = |names: &[&str]| {
+        let ids: Vec<String> = names.iter().map(|bc| format!("s:{bc}")).collect();
+        // one molecule per cell
+        (ids, names.len() as u32)
+    };
+    // `-e` is not set, so the sample name comes from `--output`.
+    let all = expect(&["AAAA-1", "AAAA-2", "AAAA-CC"]);
+    assert_eq!(run(None), all);
+    assert_eq!(run(Some("AAAA\nAAAA-CC\n")), all);
+    // A bare entry covers GEM suffixes only, not any hyphenated tail.
+    assert_eq!(run(Some("AAAA\n")), expect(&["AAAA-1", "AAAA-2"]));
+    assert_eq!(run(Some("AAAA-2\n")), expect(&["AAAA-2"]));
+    assert_eq!(
+        run(Some("AAAA-1\nAAAA-2\nAAAA-1\n")),
+        expect(&["AAAA-1", "AAAA-2"])
+    );
+    assert_eq!(
+        run(Some("AAAA-1\r\nAAAA\nAAAA\n")),
+        expect(&["AAAA-1", "AAAA-2"])
+    );
+
+    let gz = std::fs::File::create(path.join("bc.tsv.gz")).unwrap();
+    let mut gz = flate2::write::GzEncoder::new(gz, flate2::Compression::default());
+    gz.write_all(b"AAAA-2\n").unwrap();
+    gz.finish().unwrap();
+    assert_eq!(
+        cells_and_total(path, &["-b", "bc.tsv.gz"]),
+        expect(&["AAAA-2"])
+    );
+    let (ids, _) = cells_and_total(path, &["--no-sample-prefix"]);
+    assert_eq!(ids, ["AAAA-1", "AAAA-2", "AAAA-CC"]);
+}
+
+/// Cell IDs, sample IDs and every layer's sparse arrays.
+#[cfg(feature = "bam")]
+fn content(h5ad: &std::path::Path) -> (Vec<Vec<String>>, Vec<Vec<u64>>) {
+    let file = hdf5::File::open(h5ad).unwrap();
+    let text = |name: &str| {
+        let data = file.dataset(name).unwrap();
+        let values = data.read_raw::<hdf5::types::VarLenUnicode>().unwrap();
+        values.iter().map(ToString::to_string).collect()
+    };
+    let numbers = ["spliced", "unspliced", "ambiguous"]
+        .iter()
+        .flat_map(|layer| ["data", "indices", "indptr"].map(|part| (layer, part)))
+        .map(|(layer, part)| {
+            let data = file.dataset(&format!("layers/{layer}/{part}")).unwrap();
+            data.read_raw::<u64>().unwrap()
+        })
+        .collect();
+    (vec![text("obs/_index"), text("obs/SampleID")], numbers)
+}
+
+/// A barcode's sample columns follow the BAM, also when the memory budget forces
+/// the one-barcode-at-a-time retry, and after resuming.
+#[cfg(feature = "bam")]
+#[test]
+fn output_does_not_depend_on_memory_batch_size_or_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    // Many genes make a batch's dense matrix large, one cell's evidence does the rest.
+    let mut gtf = GTF.to_string();
+    for gene in 0..5000 {
+        gtf.push_str(&format!(
+            "chr1\ttest\texon\t{}\t{}\t.\t+\t.\tgene_id \"F{gene}\"; transcript_id \"F{gene}\";\n",
+            1000 + 20 * gene,
+            1010 + 20 * gene,
+        ));
+    }
+    std::fs::write(path.join("genes.gtf"), gtf).unwrap();
+    let mut records = String::new();
+    let mut add = |barcode: String, molecules: u32| {
+        // sample 2 comes first in the BAM, sample 1 first by position
+        for (sample, position) in [("2", 150), ("1", 120)] {
+            for umi in 0..molecules {
+                records.push_str(&format!(
+                    "r\t0\tchr1\t{position}\t255\t20M\t*\t0\t0\t*\t*\tCB:Z:{barcode}\tUB:Z:{umi:08}\tST:Z:{sample}\tNH:i:1\n"
+                ));
+            }
+        }
+    };
+    for cell in 0..40 {
+        add(format!("A{cell:03}-1"), 1);
+    }
+    add("T-1".to_string(), 5000);
+    write_bam(&path.join("w.bam"), &records);
+    let run = |name: &str, extra: &[&str]| {
+        let out = path.join(name);
+        std::fs::create_dir_all(&out).unwrap();
+        let h5ad = out.join("s.h5ad");
+        let mut args = vec!["run", "w.bam", "genes.gtf", "--sample-tag", "ST"];
+        args.extend(["--min-molecules", "0", "--output", h5ad.to_str().unwrap()]);
+        args.extend(extra);
+        succeeds(path, &args);
+        content(&h5ad)
+    };
+    let reference = run("big", &["--count-memory-mb", "512"]);
+    for (name, extra) in [
+        ("small", &["--count-memory-mb", "12"][..]),
+        ("single", &["--cell-batch-size", "1"][..]),
+        ("threads", &["--count-threads", "4"][..]),
+    ] {
+        assert!(run(name, extra) == reference, "{name} differs");
+    }
+    std::fs::remove_file(path.join("small/s.h5ad")).unwrap();
+    let resumed = run(
+        "small",
+        &[
+            "--count-memory-mb",
+            "512",
+            "--resume-from",
+            "small/s.counts",
+        ],
+    );
+    assert!(resumed == reference, "resumed export differs");
+}
+
+/// Small barcodes and then a large one that fits the budget only on its own.
+#[cfg(feature = "bam")]
+#[test]
+fn a_large_barcode_closes_the_batch_instead_of_stopping_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    std::fs::write(path.join("genes.gtf"), GTF).unwrap();
+    let mut records = String::new();
+    let mut add = |barcode: String, molecules: u32| {
+        for umi in 0..molecules {
+            let sample = 2 - umi % 2;
+            records.push_str(&format!(
+                "r\t0\tchr1\t120\t255\t20M\t*\t0\t0\t*\t*\tCB:Z:{barcode}\tUB:Z:{umi:08}\tST:Z:{sample}\tNH:i:1\n"
+            ));
+        }
+    };
+    for cell in 0..40 {
+        add(format!("A{cell:03}-1"), 120);
+    }
+    add("T-1".to_string(), 10_000);
+    write_bam(&path.join("w.bam"), &records);
+    let args = |output: &str, mib: &str| {
+        let mut args = vec!["run", "w.bam", "genes.gtf", "--min-molecules", "0"];
+        args.extend(["--sample-tag", "ST"]);
+        let output = path.join(output);
+        args.extend([
+            "--output",
+            output.to_str().unwrap(),
+            "--count-memory-mb",
+            mib,
+        ]);
+        args.into_iter().map(String::from).collect::<Vec<_>>()
+    };
+    let run = |output: &str, mib: &str| {
+        let owned = args(output, mib);
+        succeeds(path, &owned.iter().map(String::as_str).collect::<Vec<_>>());
+        content(&path.join(output))
+    };
+    std::fs::create_dir(path.join("big")).unwrap();
+    std::fs::create_dir(path.join("tight")).unwrap();
+    assert!(run("tight/s.h5ad", "12") == run("big/s.h5ad", "0"));
+    std::fs::create_dir(path.join("tiny")).unwrap();
+    let owned = args("tiny/s.h5ad", "4");
+    let stderr = fails(path, &owned.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(
+        stderr.contains("\"T-1\" does not fit on its own"),
+        "{stderr}"
+    );
+    // the barcodes before it are committed, and a larger budget finishes the job
+    let mut owned = args("tiny/s.h5ad", "0");
+    owned.extend(["--resume-from".into(), "tiny/s.counts".into()]);
+    succeeds(path, &owned.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(content(&path.join("tiny/s.h5ad")) == content(&path.join("big/s.h5ad")));
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn a_whitelist_that_matches_no_barcode_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    std::fs::write(path.join("genes.gtf"), GTF).unwrap();
+    write_bam(
+        &path.join("w.bam"),
+        "r\t0\tchr1\t120\t255\t20M\t*\t0\t0\t*\t*\tCB:Z:AAAA\tUB:Z:TTTT\tNH:i:1\n",
+    );
+    std::fs::write(path.join("bc.tsv"), "AAAA-1\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_scindere"))
+        .args(["run", "w.bam", "genes.gtf", "-b", "bc.tsv"])
+        .args(["--output", "s.h5ad"])
+        .current_dir(path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("remove the suffix"), "{stderr}");
+    assert!(!path.join("s.h5ad").exists() && !path.join("s.counts").exists());
+    // A matching list whose reads are all dropped (no sample tag) still succeeds.
+    std::fs::write(path.join("bc.tsv"), "AAAA\n").unwrap();
+    let args = ["run", "w.bam", "genes.gtf", "-b", "bc.tsv"];
+    succeeds(
+        path,
+        &[&args[..], &["--sample-tag", "ST", "--output", "s.h5ad"]].concat(),
+    );
 }

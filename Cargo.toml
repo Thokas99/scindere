@@ -1,6 +1,6 @@
 [package]
 name = "scindere"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Resource-aware RNA splicing quantification for single-cell transcriptomics, written in Rust."
@@ -36,6 +36,7 @@ path = "src/lib.rs"
 noodles-bam = { version = "0.90.0", optional = true }
 noodles-sam = { version = "0.85.0", optional = true }
 noodles-bgzf = { version = "0.47.0", optional = true }
+noodles-csi = { version = "0.56.0", optional = true }
 # N-dimensional arrays
 ndarray = "0.15"
 # Parallelism (replaces Cython OpenMP + numba)
@@ -70,7 +71,7 @@ hdf5 = { package = "hdf5-metno", version = "0.15" }
 # longer a C toolchain requirement (the old rust-htslib dependency is gone).
 # Build the dependency-light stub path with `cargo build --no-default-features`.
 default = ["bam"]
-bam = ["dep:noodles-bam", "dep:noodles-sam", "dep:noodles-bgzf", "dep:tempfile"]
+bam = ["dep:noodles-bam", "dep:noodles-sam", "dep:noodles-bgzf", "dep:noodles-csi", "dep:tempfile"]
 
 [profile.dev]
 opt-level = 0

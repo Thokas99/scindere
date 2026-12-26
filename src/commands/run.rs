@@ -35,12 +35,13 @@ pub struct CountingOptions {
     /// Maximum raw barcodes per count batch; memory may flush earlier, groups stay intact
     #[arg(long, default_value_t = 100)]
     pub cell_batch_size: usize,
-    /// MiB ceiling for estimated count components (not total job RSS)
-    #[arg(long, default_value_t = 512)]
+    /// MiB ceiling for estimated count components (not total job RSS).
+    /// 0 allows the memory available to the job, less 15%
+    #[arg(long, default_value_t = 0)]
     pub count_memory_mb: usize,
-    /// Number of parallel barcode-counting workers
-    #[arg(long, default_value_t = 1)]
-    pub count_threads: usize,
+    /// Parallel barcode-counting workers; the default is the available CPUs, at most 2
+    #[arg(long)]
+    pub count_threads: Option<usize>,
     /// Minimum spliced+unspliced molecules for a cell to reach the output.
     /// 0 keeps every cell. Ignored when a barcode whitelist is supplied
     /// [default: 80]
@@ -50,6 +51,12 @@ pub struct CountingOptions {
     /// with the sample name
     #[arg(long, default_value_t = false)]
     pub no_sample_prefix: bool,
+    /// `--five-prime` or `--forward-strand`; `None` detects the strand
+    #[arg(skip)]
+    pub five_prime: Option<bool>,
+    /// Set by `runbd` from `--experimental-gene-umi`
+    #[arg(skip)]
+    pub experimental_gene_umi: bool,
     /// Append structured phase and progress events to this JSONL file
     #[arg(long, value_name = "PATH")]
     pub telemetry_jsonl: Option<std::path::PathBuf>,
@@ -60,10 +67,12 @@ impl Default for CountingOptions {
             checkpoint_dir: None,
             resume_from: None,
             cell_batch_size: 100,
-            count_memory_mb: 512,
-            count_threads: 1,
+            count_memory_mb: 0,
+            count_threads: None,
             min_molecules: None,
             no_sample_prefix: false,
+            five_prime: None,
+            experimental_gene_umi: false,
             telemetry_jsonl: None,
         }
     }
@@ -151,6 +160,13 @@ pub struct RunArgs {
     /// (alias of `--count-memory-mb`)
     #[arg(long)]
     pub memory: Option<String>,
+    /// Count as 10x 5' (SC5P-R2 or SC5P-PE): reads are antisense to their transcript,
+    /// except the first mate of a pair. Detected from the reads and GTF by default
+    #[arg(long)]
+    pub five_prime: bool,
+    /// Count reads as sense to their transcript (3', SC5P-R1), whatever they look like
+    #[arg(long, conflicts_with = "five_prime")]
+    pub forward_strand: bool,
 }
 
 /// Quantifies RNA molecules from generic BAM input.
@@ -180,7 +196,8 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
         _ => (args.outputfolder.clone(), args.sampleid.clone()),
     };
     let mut counting = args.counting.clone();
-    counting.count_threads = args.threads.unwrap_or(counting.count_threads);
+    counting.five_prime = forced_strand(args.five_prime, args.forward_strand);
+    counting.count_threads = args.threads.or(counting.count_threads);
     counting.count_memory_mb = args
         .memory
         .as_deref()
@@ -212,6 +229,11 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
             telemetry,
         )
     })
+}
+
+/// `--five-prime` or `--forward-strand`, or `None` to detect.
+pub(crate) fn forced_strand(five_prime: bool, forward: bool) -> Option<bool> {
+    (five_prime || forward).then_some(five_prime)
 }
 
 /// Runs one counting command with its `--telemetry-jsonl` sink, recording a failure there.
@@ -262,8 +284,7 @@ pub fn id_generator(size: usize) -> String {
 /// 1. **Resolve inputs** — validate BAM/barcode combinations; auto-generate
 ///    `sampleid` and `outputfolder` when not provided.
 /// 2. **Parse barcodes** — read the whitelist from `bcfile` (plain or `.gz`);
-///    strip GEM-group suffixes; derive `gem_grp` (`-N` when all barcodes share
-///    one group, `x` when mixed, empty string when no whitelist).
+///    entries keep any GEM-group suffix.
 /// 3. **ExInCounter setup** — instantiate the counter with the chosen `logic`
 ///    and barcode set.
 /// 4. **Peek BAM** — inspect the first 1000 records to discover cell-barcode
@@ -313,14 +334,17 @@ pub(crate) fn run_inner_with_options(
     let mut phase_started = Instant::now();
     // ── Resolve inputs ────────────────────────────────────────────────────────
     anyhow::ensure!(!bamfile.is_empty(), "at least one BAM is required");
+    let count_threads = counting.count_threads.unwrap_or_else(|| num_cpus().min(2));
     anyhow::ensure!(
-        counting.cell_batch_size > 0 && counting.count_memory_mb > 0 && counting.count_threads > 0,
+        counting.cell_batch_size > 0 && count_threads > 0,
         "counting limits must be positive"
     );
-    let requested_count_bytes = counting
-        .count_memory_mb
-        .checked_mul(1024 * 1024)
-        .context("count budget overflow")?;
+    let requested_count_bytes = match counting.count_memory_mb {
+        0 => usize::MAX,
+        mib => mib
+            .checked_mul(1024 * 1024)
+            .context("count budget overflow")?,
+    };
     let resource_budget = ResourceBudget::discover();
     let previous = counting
         .resume_from
@@ -384,7 +408,7 @@ pub(crate) fn run_inner_with_options(
     }
 
     // ── Barcodes ──────────────────────────────────────────────────────────────
-    let (valid_bcset, gem_grp) = if let Some(bc_path) = bcfile {
+    let valid_bcset = if let Some(bc_path) = bcfile {
         let content = if bc_path.ends_with(".gz") {
             let f = fs::File::open(bc_path).with_context(|| format!("Opening {bc_path}"))?;
             let mut gz = flate2::read::MultiGzDecoder::new(f);
@@ -394,30 +418,12 @@ pub(crate) fn run_inner_with_options(
         } else {
             fs::read_to_string(bc_path).with_context(|| format!("Reading {bc_path}"))?
         };
-        let bcs: Vec<String> = content.split_whitespace().map(|s| s.to_string()).collect();
-        // A GEM group suffix exists only when the whitelist actually spells
-        // `BARCODE-N`; a bare barcode (including BD Rhapsody's integer
-        // cell-label index) carries no suffix, so none is appended to CellIDs.
-        let gem_grp_val = {
-            let suffixes: HashSet<&str> = bcs
-                .iter()
-                .filter(|bc| bc.contains('-'))
-                .map(|bc| bc.split('-').last().unwrap_or(bc.as_str()))
-                .collect();
-            match suffixes.len() {
-                0 => String::new(),
-                1 => format!("-{}", suffixes.iter().next().unwrap()),
-                _ => "x".to_string(),
-            }
-        };
-        let bcset: HashSet<String> = bcs
-            .iter()
-            .map(|bc| bc.splitn(2, '-').next().unwrap_or(bc).to_string())
-            .collect();
+        // Entries are kept as written; see `ExInCounter::whitelisted`.
+        let bcset: HashSet<String> = content.split_whitespace().map(str::to_string).collect();
         log::info!("Read {} cell barcodes from {bc_path}", bcset.len());
-        (Some(bcset), gem_grp_val)
+        Some(bcset)
     } else {
-        (None, String::new())
+        None
     };
 
     // ── ExInCounter setup ─────────────────────────────────────────────────────
@@ -427,6 +433,7 @@ pub(crate) fn run_inner_with_options(
         umi_extension
     };
     let logic_box = logic_from_name(logic);
+    let stranded = logic_box.stranded();
 
     let mut exincounter = ExInCounter::new(
         sampleid.clone(),
@@ -437,6 +444,8 @@ pub(crate) fn run_inner_with_options(
         "0",
         outputfolder.clone(),
     )?;
+
+    exincounter.retry_one_worker = counting.count_threads.is_none();
 
     // ── Shared memory / thread limits ─────────────────────────────────────────
     let threads_to_use = samtools_threads.max(1).min(num_cpus());
@@ -482,11 +491,17 @@ pub(crate) fn run_inner_with_options(
     let min_molecules = counting.min_molecules.unwrap_or(80);
     exincounter.min_molecules = min_molecules;
     exincounter.sample_prefix = !counting.no_sample_prefix;
+    exincounter.five_prime = counting.five_prime.unwrap_or(false);
+    exincounter.experimental_gene_umi = counting.experimental_gene_umi;
     if min_molecules == 0 {
         log::info!("Minimum-molecule cell filtering disabled");
     }
     if counting.no_sample_prefix {
         log::info!("Cell identifiers keep the native barcode");
+    }
+    // Before sorting and the checkpoint, so a wrong list leaves nothing behind.
+    if bcfile.is_some() && tagname != "NOTAG" {
+        exincounter.require_whitelist_match(bamfile)?;
     }
     telemetry_phase(telemetry, "input_setup", &mut phase_started)?;
 
@@ -577,6 +592,15 @@ pub(crate) fn run_inner_with_options(
     }
     telemetry_phase(telemetry, "annotation_load", &mut phase_started)?;
 
+    // Both passes need the strand, so it is settled before the first.
+    if stranded {
+        exincounter.five_prime = crate::commands::inspect::detect_five_prime(
+            bamfile,
+            &exincounter.annotations_by_chrm_strand,
+            counting.five_prime,
+        )?;
+    }
+
     // ── Mark up introns ───────────────────────────────────────────────────────
     log::info!("Scanning BAM(s) to validate intron intervals");
     for bmf in bamfile.iter() {
@@ -602,7 +626,7 @@ pub(crate) fn run_inner_with_options(
         .iter()
         .map(|p| InputIdentity::read(Path::new(p)))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let settings = serde_json::to_string(&(
+    let mut settings = serde_json::to_string(&(
         env!("CARGO_PKG_VERSION"),
         logic,
         multimap,
@@ -616,13 +640,18 @@ pub(crate) fn run_inner_with_options(
         min_molecules,
         !counting.no_sample_prefix,
         provenance,
+        exincounter.five_prime,
+        // Barcodes keep their suffix, junction reads never support an intron and
+        // transcripts are ranked by aligned bases;
+        // counts of earlier builds differ and must not mix.
+        "native-barcodes+junction-rule+aligned-bases",
     ))?;
-    let gem = if exincounter.filter_mode {
-        gem_grp
-    } else {
-        String::new()
-    };
-    let metadata = Metadata::from_counter(&exincounter, gem, identities, settings)?;
+    // Appended only when on, so checkpoints and reports without it are unchanged.
+    if exincounter.experimental_gene_umi {
+        settings.pop();
+        settings.push_str(r#","experimental-gene-umi"]"#);
+    }
+    let metadata = Metadata::from_counter(&exincounter, identities, settings)?;
     let root = counting
         .resume_from
         .clone()
@@ -681,7 +710,7 @@ pub(crate) fn run_inner_with_options(
                         counting.cell_batch_size,
                         offset,
                         requested_count_bytes,
-                        counting.count_threads,
+                        count_threads,
                         || resource_budget.current_safe_capacity_bytes(),
                         Some(&mut progress),
                         |parts, next, diagnostics| {
@@ -710,7 +739,7 @@ pub(crate) fn run_inner_with_options(
                     counting.cell_batch_size,
                     offset,
                     requested_count_bytes,
-                    counting.count_threads,
+                    count_threads,
                     || resource_budget.current_safe_capacity_bytes(),
                     None,
                     |parts, next, diagnostics| {
@@ -735,6 +764,17 @@ pub(crate) fn run_inner_with_options(
         });
     }
     telemetry_phase(telemetry, "counting", &mut phase_started)?;
+    if checkpoint.manifest.batches.is_empty() {
+        // BD: an empty matrix here means the tags are not what `runbd` expects.
+        anyhow::ensure!(
+            !cb_is_integer,
+            "every read was rejected, so there is no cell to output; run `scindere inspect` on the BAM to check its CB, MA, CN and NH tags. Delete {} before running again",
+            root.display()
+        );
+        if bcfile.is_some() {
+            log::warn!("No read was counted, so the output has no cells.");
+        }
+    }
     // Annotation and barcode buffers are not needed by checkpoint-backed export.
     drop(exincounter);
     let output_baseline = crate::telemetry::process_memory_kib()
@@ -821,9 +861,8 @@ fn telemetry_best_effort(
     }
 }
 
-/// Count logical CPU cores by counting `processor` entries in `/proc/cpuinfo`.
-///
-/// Falls back to 1 when `/proc/cpuinfo` is unavailable (non-Linux systems).
+/// Cores this job may use: the smaller of the process CPU set / cgroup quota
+/// and Slurm's per-task or per-node count. 1 if unknown.
 #[cfg(feature = "bam")]
 fn num_cpus() -> usize {
     let affinity = std::thread::available_parallelism()
@@ -877,75 +916,6 @@ mod tests {
         let mut telemetry = Some(Telemetry::open(Path::new("/dev/full")).unwrap());
         telemetry_best_effort(&mut telemetry, |t| t.phase("test", Duration::ZERO));
         assert!(telemetry.is_none());
-    }
-
-    // ── barcode parsing (gem_grp logic extracted for testing) ─────────────────
-
-    fn parse_gem_grp(bcs: &[&str]) -> String {
-        let suffixes: std::collections::HashSet<&str> = bcs
-            .iter()
-            .copied()
-            .filter(|bc| bc.contains('-'))
-            .map(|bc| bc.split('-').last().unwrap_or(bc))
-            .collect();
-        match suffixes.len() {
-            0 => String::new(),
-            1 => format!("-{}", suffixes.iter().next().unwrap()),
-            _ => "x".to_string(),
-        }
-    }
-
-    fn parse_bcset(bcs: &[&str]) -> std::collections::HashSet<String> {
-        bcs.iter()
-            .map(|bc| bc.splitn(2, '-').next().unwrap_or(bc).to_string())
-            .collect()
-    }
-
-    #[test]
-    fn gem_grp_single_suffix_extracts_dash_suffix() {
-        let bcs = ["ACGT-1", "TTTT-1", "GGGG-1"];
-        assert_eq!(parse_gem_grp(&bcs), "-1");
-    }
-
-    #[test]
-    fn gem_grp_multiple_suffixes_returns_x() {
-        let bcs = ["ACGT-1", "TTTT-2"];
-        assert_eq!(parse_gem_grp(&bcs), "x");
-    }
-
-    #[test]
-    fn gem_grp_no_suffix_returns_empty_group() {
-        let bcs = ["ACGTACGT", "TTTTGGGG"];
-        assert_eq!(parse_gem_grp(&bcs), "");
-    }
-
-    #[test]
-    fn gem_grp_bare_barcodes_carry_no_group_suffix() {
-        // BD Rhapsody lists integer cell-label indexes; the whole entry is the
-        // barcode, and no `-N` GEM group exists to append to CellIDs.
-        let bcs = ["1", "2", "3"];
-        assert_eq!(parse_gem_grp(&bcs), "");
-        let set = parse_bcset(&bcs);
-        assert_eq!(
-            set,
-            HashSet::from(["1".to_string(), "2".to_string(), "3".to_string()])
-        );
-    }
-
-    #[test]
-    fn bcset_strips_gem_group_suffix() {
-        let bcs = ["ACGT-1", "TTTT-1"];
-        let set = parse_bcset(&bcs);
-        assert!(set.contains("ACGT"));
-        assert!(set.contains("TTTT"));
-        assert!(!set.iter().any(|s| s.contains('-')));
-    }
-
-    #[test]
-    fn bcset_no_suffix_keeps_full_barcode() {
-        let bcs = ["ACGTACGT"];
-        let set = parse_bcset(&bcs);
-        assert!(set.contains("ACGTACGT"));
     }
 
     // ── sampleid auto-generation ──────────────────────────────────────────────
@@ -1066,59 +1036,5 @@ mod tests {
     #[test]
     fn peek_runs_when_no_tags_provided() {
         assert!(!should_skip_peek(None, None));
-    }
-
-    // ── sample-tag demultiplexing: composite cell-key → CellID / SampleID ──────
-    //
-    // Mirrors the inline logic in `run_inner_with_options` that splits each "{sample}|{bc}"
-    // counting key into a CellID and a SampleID. Kept in sync by hand, in the
-    // same test-only style as `parse_gem_grp` / `derive_sampleid` above.
-
-    fn derive_cellids(
-        all_bcs: &[&str],
-        sampleid: &str,
-        gem_grp: &str,
-    ) -> (Vec<String>, Vec<String>, bool) {
-        let mut cell_ids = Vec::new();
-        let mut sample_ids = Vec::new();
-        let mut any_sample = false;
-        for key in all_bcs {
-            let (sample, bc) = key.split_once('|').unwrap_or(("", key));
-            if sample.is_empty() {
-                cell_ids.push(format!("{sampleid}:{bc}{gem_grp}"));
-            } else {
-                any_sample = true;
-                cell_ids.push(format!("{sampleid}_{sample}:{bc}{gem_grp}"));
-            }
-            sample_ids.push(sample.to_string());
-        }
-        (cell_ids, sample_ids, any_sample)
-    }
-
-    #[test]
-    fn cellid_single_sample_keeps_legacy_format() {
-        // sample empty → unchanged CellID, no SampleID attr written.
-        let (cell_ids, sample_ids, any_sample) =
-            derive_cellids(&["|ACGT", "|TTTT"], "mysample", "-1");
-        assert_eq!(cell_ids, vec!["mysample:ACGT-1", "mysample:TTTT-1"]);
-        assert_eq!(sample_ids, vec!["", ""]);
-        assert!(!any_sample);
-    }
-
-    #[test]
-    fn cellid_multi_sample_folds_sample_into_id() {
-        let (cell_ids, sample_ids, any_sample) =
-            derive_cellids(&["S1|ACGT", "S2|ACGT"], "mysample", "");
-        // Same barcode in two samples must yield distinct CellIDs (no collision).
-        assert_eq!(cell_ids, vec!["mysample_S1:ACGT", "mysample_S2:ACGT"]);
-        assert_ne!(cell_ids[0], cell_ids[1]);
-        assert_eq!(sample_ids, vec!["S1", "S2"]);
-        assert!(any_sample);
-    }
-
-    #[test]
-    fn cellid_multi_sample_preserves_gem_group_suffix() {
-        let (cell_ids, _, _) = derive_cellids(&["S1|ACGT"], "mysample", "-1");
-        assert_eq!(cell_ids, vec!["mysample_S1:ACGT-1"]);
     }
 }

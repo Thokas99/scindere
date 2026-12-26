@@ -1,8 +1,55 @@
 # Changelog
 
-## Unreleased
+## Scindere 0.4.0 - strand detection and corrected counts
 
-- Licence: Scindere is now MIT. The parts derived from velocyto-rs and velocyto.py stay BSD 2-Clause, see `THIRD_PARTY_NOTICES.md`.
+Released 2026-12-26.
+
+Counts differ from 0.3.1 and some cell IDs are renamed, so do not mix results of the two versions. Checkpoints from 0.3.1 or any earlier build cannot be resumed: finish them with the build that wrote them, or start again. `write-output` still exports completed ones.
+
+What changes counts:
+
+- All changes below together, against 0.3.1 on a full 10x PBMC 1k BAM (76.9M reads): `spliced` +7.4%, `unspliced` -10.9%, `ambiguous` +30.3%, 1,420 cells instead of 1,421. `MALAT1` accounts for most of the `ambiguous` change; without it, `ambiguous` moves +1.2%, `unspliced` -7.2% and `spliced` +7.4%. Most of the genes that move are ribosomal protein genes, whose mature reads were counted as `unspliced`.
+- 10x 5' libraries are now counted on the right strand. `run` and `run10x` detect it from the BAM and GTF; before, most 5' molecules were lost or given to genes on the opposite strand. On 243 cells of a 10x 5' PBMC sample, 3.4% of Cell Ranger's molecules were matched when counting as sense and 74.1% when counting as antisense (exonic layers).
+- Soft-clipped bases no longer shift a read's position, the last annotation feature of each chromosome strand is now matched, and repeat-mask intervals no longer carry over to the next chromosome strand. On a full 10x PBMC 1k BAM (76.9M reads) these changed spliced by +0.7%, unspliced by -1.1% and ambiguous by +4.5%; MALAT1 is 89% of the ambiguous change.
+- A spliced read no longer supports a transcript that has one of its aligned blocks in an intron (velocyto keeps such transcripts). Some molecules move from `ambiguous` or uncounted to `spliced`, and some formerly `unspliced` ones are now rejected because their reads no longer agree on a transcript. In a prototype on a 15M-read 10x sample, this lowered `ambiguous` by 3.0% (43.5% on a chromosome 19 slice).
+- Isoforms are now ranked by the aligned bases they explain, not by the number of exon and intron hits, so a transcript that splits a read into exon plus intron no longer beats one where the read is plainly exonic. This departs from velocyto. On 204 complete PBMC 1k cells, compared with a build without this change: `spliced` +4.9%, `unspliced` -9.0%, `ambiguous` +31% (mostly `MALAT1`), counted molecules +1.5%.
+- Without a whitelist, which cells pass the molecule filter can change with the counts.
+
+What changes cell IDs and whitelists:
+
+- Cell barcodes keep their suffix (`-1`, `-2`). Before, two wells with the same barcode were merged into one cell.
+  - `run10x`, and `run -b` with a list that has a single `-N` suffix present on every BAM barcode: cell IDs are unchanged.
+  - `run` without a whitelist, or with a bare one, on a BAM with suffixes: `sample:ACGT` is now `sample:ACGT-1`. Joins by name need updating.
+  - A whitelist with several suffixes gives `ACGT-1` and `ACGT-2` instead of `ACGTx`.
+- A suffixed whitelist entry no longer counts reads with another suffix or none.
+- A whitelist that matches no barcode in the BAM is now an error. An output left with no cells for another reason logs a warning.
+- Other hyphenated barcodes (`AAAA-CC`) are no longer cut at the hyphen.
+
+New:
+
+- Strand detection, with `--five-prime` and the new `--forward-strand` to set it. When the reads do not say, they are counted as sense, with a warning. `runbd` always counts sense and only warns.
+- `inspect` samples the whole BAM, takes an optional GTF, warns about problems and suggests the command to run. Its report has a new layout.
+- `runbd --experimental-gene-umi` (experimental, off by default) counts molecules of different genes that share a cell and UMI separately; without it they are dropped. It has not been validated against BD's molecule tables. A prototype of the method added 15% more molecules on 200 cells of one BD WTA BAM (6% in shallow cells, 22% in deep ones).
+
+Fixed:
+
+- `runbd` (and `run --cb-is-integer`) accepts `CB` written as a decimal string, as in a real BD Bioproduct BAM. Before, every read was rejected and the run ended successfully with an empty matrix; such a run is now an error.
+- Counting no longer stops on a 512 MiB default: without `--memory` it may use the memory available to the job, less 15%, and a batch that would exceed the budget is closed earlier. Only a barcode that does not fit on its own stops the run, and the error names it.
+- With `--sample-tag`, the order of a barcode's sample columns no longer depends on the memory limit.
+
+Faster:
+
+- Counting uses the CPUs available to the job (CPU set, cgroup quota, Slurm), at most 2, instead of 1. The worker count does not change the output; `--threads 1` restores the old behaviour.
+- Sorting a BAM large enough to need two merge passes uses less temporary disk, because chunks are removed once merged: 37% less on a forced two-pass sort.
+
+For library users:
+
+- `CountingOptions` has new fields (`five_prime`, `experimental_gene_umi`), `count_threads` is now optional and `count_memory_mb` defaults to 0 (no fixed ceiling).
+
+Documentation and licence:
+
+- Scindere is now MIT. The parts derived from velocyto-rs and velocyto.py stay BSD 2-Clause, see `THIRD_PARTY_NOTICES.md`.
+- The documentation explains strand detection, cell identifiers, the memory limit and what `ambiguous` means.
 
 ## Scindere 0.3.1 - faster at default settings
 

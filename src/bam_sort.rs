@@ -479,6 +479,11 @@ fn sort_bam_by_tag_with_spill_dir(
                 },
             )?;
             File::open(&path)?.sync_all()?;
+            // Merged runs are not read again: an interrupted sort starts over.
+            for run in runs {
+                std::fs::remove_file(run)
+                    .with_context(|| format!("removing merged run {}", run.display()))?;
+            }
             let output_bytes = std::fs::metadata(&path)?.len();
             progress.stage = "merge_group_complete";
             progress.output_records_written = records_written;
@@ -993,10 +998,14 @@ mod tests {
             .map(|(i, n)| (n.as_str(), Some(if i % 2 == 0 { "b" } else { "a" })))
             .collect();
         write_bam(&input, &records);
-        sort_bam_by_tag(&input, &output, "CB", 0, 1).unwrap();
+        let spills = dir.path().join("spills");
+        sort_bam_by_tag_with_spill_dir(&input, &output, "CB", 0, 1, &spills, 0, &mut |_| {})
+            .unwrap();
         let keys = read_keys(&output);
         assert_eq!(keys.len(), 70);
         assert_contiguous(&keys);
+        // 70 one-record runs, fan-in 32: only the three merged groups remain
+        assert_eq!(std::fs::read_dir(&spills).unwrap().count(), 3);
     }
 
     #[test]

@@ -29,6 +29,14 @@ Cells are rows and genes are columns. Matrices are sparse CSR.
 
 See [open in Python](../getting-started/quick-start.md#4-open-in-python) and [cell IDs](configuration.md#cells-and-identifiers).
 
+## What `ambiguous` means
+
+A molecule is `ambiguous` when the transcripts of one gene that are compatible with all its reads disagree: the reads are exonic in one and intronic in another. So the layer depends heavily on the annotation. Extra or partial isoforms, such as retained introns, raise it, and a few genes can hold much of it (in 10x human data with GENCODE, `MALAT1`). A filtered GTF, for example `basic` transcripts only, gives a lower `ambiguous` share and also moves molecules between the other layers. Compare runs only when they used the same GTF.
+
+A spliced read (CIGAR `N`) is never evidence for a transcript that has one of its aligned blocks in an intron.
+
+Among the transcripts a read overlaps, those that explain the most aligned bases are kept. velocyto ranks them by the number of exon and intron hits instead.
+
 ## Checkpoint format and compatibility
 
 A checkpoint is a directory with metadata, a manifest, compressed sparse count shards and a diagnostics ledger. The current format is version 2.

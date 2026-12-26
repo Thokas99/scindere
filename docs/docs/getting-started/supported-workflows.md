@@ -69,11 +69,17 @@ scindere runbd sample_Bioproduct.bam \
 
 The GTF can be positional or given with `--gtf`. `runbd` applies these conventions:
 
-- `CB` is an integer cell label
+- `CB` is a cell label number, stored as an integer or as a decimal string; a run in which every read is rejected stops with an error
 - `MA` (RSEC-adjusted) is the molecular identifier. The raw `MR` tag is never used.
 - only reads with `CN:Z:T` (putative cells) are counted
 
 It reads the whitelist from `[sample]_RSEC_MolsPerCell_MEX.zip` beside the BAM, if present, and writes the extracted list there as `[sample]_RSEC_MolsPerCell_MEX.barcodes.tsv`. Override it with `--bcfile`. An archive that cannot be read, or a list that cannot be written, stops the run. Without any whitelist, the [molecule filter](../user-guide/configuration.md#cells-and-identifiers) applies. `--min-molecules 0` keeps every cell.
+
+### Molecules that share a UMI
+
+BD UMIs are 8 bases and corrected per gene, so molecules of different genes in one cell often share a UMI. **Without `--experimental-gene-umi`, such molecules are dropped**, more of them the deeper the cell.
+
+`--experimental-gene-umi` counts them separately: the reads of one sample, cell and UMI form one molecule for each group of overlapping compatible genes. A read compatible with genes of two groups joins them, and the molecule is then dropped as before. Molecules supported by a single read are kept. The flag is experimental: its counts have not been validated against BD's own molecule tables. It works with every `--logic` except `SmartSeq2`.
 
 Add `--sample-tag ST` only for a multiplexed BAM. Single-sample Bioproduct BAMs have no `ST` tag.
 

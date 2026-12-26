@@ -34,6 +34,8 @@ use noodles_bam as bam;
 use noodles_bam::Record;
 #[cfg(feature = "bam")]
 use noodles_sam::alignment::record::cigar::op::Kind;
+#[cfg(feature = "bam")]
+use noodles_sam::alignment::record::Flags;
 use rayon::prelude::*;
 
 pub struct ExInCounter {
@@ -62,6 +64,11 @@ pub struct ExInCounter {
     /// True when the cell-barcode tag holds an integer cell-label index
     /// (BD Rhapsody `CB`) rather than a nucleotide sequence.
     pub cb_is_integer: bool,
+    /// 10x 5' library: reads are antisense to their transcript, except the first mate of a pair.
+    pub five_prime: bool,
+    /// Experimental (`runbd`): molecules of different genes that share a cell and
+    /// UMI are counted separately instead of being intersected into nothing.
+    pub experimental_gene_umi: bool,
     /// BAM tag whose `T`/`x` value marks a putative cell (BD Rhapsody `CN`).
     /// `None` when no such filter applies, which keeps all observed barcodes.
     pub putative_cell_tag: Option<String>,
@@ -78,6 +85,9 @@ pub struct ExInCounter {
     pub feature_indexes: HashMap<String, FeatureIndex>,
     /// chromstrand → FeatureIndex for repeat masks, built in count
     pub mask_indexes: HashMap<String, FeatureIndex>,
+    /// Set when the worker count was defaulted rather than asked for
+    #[cfg_attr(not(feature = "bam"), allow(dead_code))]
+    pub(crate) retry_one_worker: bool,
 }
 
 pub enum UmiExtension {
@@ -138,6 +148,11 @@ impl BatchMemory {
             .saturating_add(self.checkpoint_bytes)
     }
 
+    /// Charges retained evidence bookkeeping, doubled like the evidence itself.
+    fn charge(&mut self, bytes: usize) {
+        self.evidence_bytes = self.evidence_bytes.saturating_add(2 * bytes);
+    }
+
     fn already_allocated_bytes(&self) -> usize {
         (self.read_bytes / 2).saturating_add(self.cell_key_bytes)
     }
@@ -146,7 +161,7 @@ impl BatchMemory {
         let estimate = self.estimated_bytes();
         anyhow::ensure!(
             estimate <= self.effective_limit,
-            "count memory budget exceeded: component={component} estimated_bytes={estimate} requested_limit_bytes={} effective_limit_bytes={}; checkpoints retained; increase --count-memory-mb or reduce --cell-batch-size",
+            "count memory budget exceeded: component={component} estimated_bytes={estimate} requested_limit_bytes={} effective_limit_bytes={}; checkpoints retained",
             self.requested_limit,
             self.effective_limit
         );
@@ -295,13 +310,27 @@ impl ExInCounter {
             umibarcode_str: "UB".to_string(),
             sample_tag: None,
             cb_is_integer: false,
+            five_prime: false,
+            experimental_gene_umi: false,
             putative_cell_tag: None,
             min_molecules: 80,
             sample_prefix: true,
             tms_flat: Vec::new(),
             feature_indexes: HashMap::new(),
             mask_indexes: HashMap::new(),
+            retry_one_worker: false,
         })
+    }
+
+    /// Strand of the transcript a read comes from.
+    #[cfg(feature = "bam")]
+    fn transcript_strand(&self, flags: Flags) -> char {
+        let antisense = self.five_prime && !(flags.is_segmented() && flags.is_first_segment());
+        if flags.is_reverse_complemented() != antisense {
+            '-'
+        } else {
+            '+'
+        }
     }
 
     // ── UMI / barcode extraction ──────────────────────────────────────────────
@@ -414,6 +443,45 @@ impl ExInCounter {
         Ok(format!("{umi}_{rname}:{rstart}"))
     }
 
+    /// A whitelist entry matches its exact barcode; a bare entry also matches
+    /// that barcode with any GEM-group suffix (`-1`, `-2`), each a cell of its own.
+    #[cfg(feature = "bam")]
+    fn whitelisted(&self, bc: &str) -> bool {
+        self.valid_bcset.contains(bc)
+            || gem_stem(bc).is_some_and(|stem| self.valid_bcset.contains(stem))
+    }
+
+    /// Fails when no barcode in any BAM matches the whitelist; stops at the first match.
+    #[cfg(feature = "bam")]
+    pub fn require_whitelist_match(&self, bamfiles: &[String]) -> anyhow::Result<()> {
+        let mut bam_suffixed = false;
+        for bamfile in bamfiles {
+            let mut reader = open_bam_threaded(bamfile)?;
+            reader
+                .read_header()
+                .map_err(|e| anyhow::anyhow!("Cannot read BAM header {bamfile}: {e}"))?;
+            let mut rec = Record::default();
+            while reader.read_record(&mut rec)? != 0 {
+                if let Ok(bc) = self.normal_cell_barcode_get(&rec) {
+                    if self.whitelisted(&bc) {
+                        return Ok(());
+                    }
+                    bam_suffixed |= gem_stem(&bc).is_some();
+                }
+            }
+        }
+        let hint = if !bam_suffixed && self.valid_bcset.iter().any(|bc| gem_stem(bc).is_some()) {
+            ": the list entries carry a suffix (ACGT-1) and the BAM barcodes do not; \
+             remove the suffix from the list"
+        } else {
+            ""
+        };
+        anyhow::bail!(
+            "no {} barcode in the BAM matches the whitelist{hint}",
+            self.cellbarcode_str
+        )
+    }
+
     /// Python: _normal_cell_barcode_get
     ///
     /// The BD Rhapsody `CB` tag is an integer cell-label index (1-384**3), so
@@ -431,22 +499,40 @@ impl ExInCounter {
             .get(&cb_tag)
             .ok_or_else(|| anyhow::anyhow!("CB tag {} missing", self.cellbarcode_str))?
             .map_err(|e| anyhow::anyhow!("CB tag {} read error: {e}", self.cellbarcode_str))?;
-        if self.cb_is_integer {
-            let index = tag.as_int().with_context(|| {
-                format!(
-                    "CB tag {} is not an integer cell-label index",
-                    self.cellbarcode_str
-                )
-            })?;
-            anyhow::ensure!(
-                index > 0,
-                "CB tag {} is 0: no cell label detected",
-                self.cellbarcode_str
-            );
-            return Ok(index.to_string());
+        self.barcode_value(tag)
+    }
+
+    /// The barcode held by a cell tag. A BD cell label is an integer tag or, as in
+    /// real Bioproduct BAMs, its decimal string; both give the same barcode.
+    #[cfg(feature = "bam")]
+    fn barcode_value(
+        &self,
+        tag: noodles_sam::alignment::record::data::field::Value,
+    ) -> anyhow::Result<String> {
+        use noodles_sam::alignment::record::data::field::Value;
+        if !self.cb_is_integer {
+            return Ok(aux_to_string(tag));
         }
-        let full = aux_to_string(tag);
-        Ok(full.split('-').next().unwrap_or(&full).to_string())
+        let index = match &tag {
+            // Canonical digits only: the sort groups strings by their bytes.
+            Value::String(s) if !s.starts_with(b"0") && s.iter().all(u8::is_ascii_digit) => {
+                std::str::from_utf8(s).ok().and_then(|s| s.parse().ok())
+            }
+            Value::String(s) if AsRef::<[u8]>::as_ref(s) == b"0" => Some(0),
+            _ => tag.as_int(),
+        }
+        .with_context(|| {
+            format!(
+                "CB tag {} is not an integer cell-label index",
+                self.cellbarcode_str
+            )
+        })?;
+        anyhow::ensure!(
+            index > 0,
+            "CB tag {} is 0: no cell label detected",
+            self.cellbarcode_str
+        );
+        Ok(index.to_string())
     }
 
     /// Reads that do not come from a putative cell (BD Rhapsody `CN` tag is
@@ -625,13 +711,12 @@ impl ExInCounter {
                     p += length;
                 }
                 4 => {
-                    // BAM_CSOFT_CLIP
+                    // BAM_CSOFT_CLIP: clipped bases consume no reference.
                     if p == pos {
                         clip5 = length;
                     } else {
                         clip3 = length;
                     }
-                    p += length;
                 }
                 1 => {
                     // BAM_CINS
@@ -715,12 +800,10 @@ impl ExInCounter {
 
         let mut repeat_ivls_list: Vec<Feature> = Vec::new();
         let first = parse_gtf_fields(&gtf_lines[0]);
-        let mut curr_chrom = normalize_chrom(&first.0);
         let mut curr_start = first.3;
         let mut curr_end = first.4;
-        let mut curr_strand = first.6.clone();
         let mut curr_n: i64 = 1;
-        let mut curr_chromstrand = format!("{curr_chrom}{curr_strand}");
+        let mut curr_chromstrand = format!("{}{}", normalize_chrom(&first.0), first.6);
 
         for line in &gtf_lines[1..] {
             let fields = parse_gtf_fields(line);
@@ -730,25 +813,15 @@ impl ExInCounter {
             let strand = fields.6.clone();
             let chromstrand = format!("{chrom}{strand}");
 
-            // BUG 1 fix: on chromstrand change, save the accumulated list (WITHOUT
-            // the pending curr_start/curr_end interval) under the old key, then
-            // reset the list.  curr_start/curr_end are intentionally NOT reset here
-            // — they still represent the pending interval and will be tested against
-            // the tolerance threshold below on the new chromstrand.
-            // Python equivalent:
-            //   self.mask_ivls_by_chromstrand[curr_chromstrand] = repeat_ivls_list
-            //   repeat_ivls_list = []
-            //   curr_chrom = chrom; curr_strand = strand
-            //   curr_chromstrand = curr_chrom + curr_strand
-            //   # then falls through to the `if start > curr_end + tolerance` check
+            // The pending interval belongs to the chromosome strand being left.
             if chromstrand != curr_chromstrand {
-                self.mask_ivls_by_chromstrand
-                    .insert(curr_chromstrand.clone(), repeat_ivls_list);
-                repeat_ivls_list = Vec::new();
-                curr_chrom = chrom;
-                curr_strand = strand;
-                curr_chromstrand = format!("{curr_chrom}{curr_strand}");
-                // Do NOT reset curr_start / curr_end / curr_n here.
+                repeat_ivls_list.push(Feature::new(curr_start, curr_end, b'r', curr_n, None));
+                self.mask_ivls_by_chromstrand.insert(
+                    std::mem::replace(&mut curr_chromstrand, chromstrand),
+                    std::mem::take(&mut repeat_ivls_list),
+                );
+                (curr_start, curr_end, curr_n) = (start, end, 1);
+                continue;
             }
 
             if start > curr_end + tolerance {
@@ -1211,20 +1284,11 @@ impl ExInCounter {
                     Some(tag) => tag,
                     None => continue,
                 };
-                let bc = if self.cb_is_integer {
-                    tag.as_int()
-                        .with_context(|| {
-                            format!(
-                                "CB tag {} is not an integer cell-label index",
-                                self.cellbarcode_str
-                            )
-                        })?
-                        .to_string()
-                } else {
-                    let bc_raw = aux_to_string(tag);
-                    bc_raw.split('-').next().unwrap_or("").to_string()
+                // An unreadable label is left to counting, which reports it.
+                let Ok(bc) = self.barcode_value(tag) else {
+                    continue;
                 };
-                if !self.valid_bcset.contains(&bc) {
+                if !self.whitelisted(&bc) {
                     continue;
                 }
             }
@@ -1238,11 +1302,7 @@ impl ExInCounter {
                 None => continue,
             };
             let chrom = normalize_chrom(std::str::from_utf8(chrom_bytes).unwrap_or(""));
-            let strand = if rec.flags().is_reverse_complemented() {
-                '-'
-            } else {
-                '+'
-            };
+            let strand = self.transcript_strand(rec.flags());
             // noodles alignment_start() is 1-based, matching the old htslib `pos() + 1`.
             let pos = match rec.alignment_start() {
                 Some(Ok(p)) => p.get() as i64,
@@ -1602,7 +1662,6 @@ impl ExInCounter {
         let mut cell_batch_bcs: HashSet<String> = HashSet::new();
         let mut cell_batch_order: Vec<String> = Vec::new();
         let mut cell_batch_group_cell_counts: Vec<usize> = Vec::new();
-        let mut cell_batch_end_offsets: Vec<u64> = Vec::new();
         let mut cell_batch_diagnostics: Vec<DiagnosticsDelta> = Vec::new();
         let mut reads_to_count: Vec<Read> = Vec::new();
         let mut pending_diagnostics = DiagnosticsDelta::default();
@@ -1629,7 +1688,45 @@ impl ExInCounter {
             )?;
         }
 
+        // A batch that does not fit is read again from its first record and closed
+        // earlier, so only a barcode that does not fit on its own stops the run.
+        let mut batch_start = u64::from(reader.get_ref().virtual_position());
+        let mut batch_cap = cell_batch_size;
+        let mut rewind = false;
+        let fewer_barcodes = |error: anyhow::Error, keep: usize, barcode: &str| {
+            anyhow::ensure!(
+                keep > 0,
+                "{error}. Barcode {barcode:?} does not fit on its own: give --memory a larger value, or run with more free or allocated memory"
+            );
+            debug!("closing the batch after {keep} barcodes: {error}");
+            Ok(keep)
+        };
+
         loop {
+            if std::mem::take(&mut rewind) {
+                reader = open_bam_threaded(bamfile)?;
+                reader.read_header()?;
+                noodles_bgzf::io::Seek::seek_to_virtual_position(
+                    reader.get_mut(),
+                    noodles_bgzf::VirtualPosition::from(batch_start),
+                )?;
+                exhausted = false;
+                pending_diagnostics = DiagnosticsDelta::default();
+                cell_batch.clear();
+                cell_batch_bcs.clear();
+                cell_batch_order.clear();
+                cell_batch_group_cell_counts.clear();
+                cell_batch_diagnostics.clear();
+                batch_memory =
+                    BatchMemory::new(requested_limit_bytes, batch_memory.effective_limit);
+                reset_read_buffer(&mut reads_to_count, batch_memory.effective_limit);
+                for index in self.feature_indexes.values_mut() {
+                    index.reset();
+                }
+                for index in self.mask_indexes.values_mut() {
+                    index.reset();
+                }
+            }
             // Fetch next valid Read
             let r_opt: Option<Read> = if exhausted {
                 None
@@ -1755,7 +1852,7 @@ impl ExInCounter {
                         }
                         None => String::new(),
                     };
-                    if self.filter_mode && !self.valid_bcset.contains(&bc) {
+                    if self.filter_mode && !self.whitelisted(&bc) {
                         let label = if sample.is_empty() {
                             self.sampleid.as_str()
                         } else {
@@ -1792,11 +1889,7 @@ impl ExInCounter {
                         }
                     };
                     let chrom = normalize_chrom(std::str::from_utf8(chrom_bytes).unwrap_or(""));
-                    let strand = if rec.flags().is_reverse_complemented() {
-                        '-'
-                    } else {
-                        '+'
-                    };
+                    let strand = self.transcript_strand(rec.flags());
                     // noodles alignment_start() is 1-based, matching old htslib `pos() + 1`.
                     let pos = match rec.alignment_start() {
                         Some(Ok(p)) => p.get() as i64,
@@ -1881,11 +1974,6 @@ impl ExInCounter {
                     break;
                 }
             }
-            if raw_barcode_boundary {
-                if let Some(end_offset) = cell_batch_end_offsets.last_mut() {
-                    *end_offset = next_record_offset;
-                }
-            }
             let mut next_cell_key = r_opt
                 .as_ref()
                 .map(|read| [&read.sample, "|", &read.bc].concat());
@@ -1931,7 +2019,12 @@ impl ExInCounter {
                 batch_memory.effective_limit = effective_limit;
                 projected_memory.effective_limit = effective_limit;
                 if !cell_batch_bcs.is_empty() {
-                    batch_memory.check("current_batch")?;
+                    if let Err(error) = batch_memory.check("current_batch") {
+                        let keep = cell_batch_bcs.len() - 1;
+                        batch_cap = fewer_barcodes(error, keep, &cell_batch_order[0])?;
+                        rewind = true;
+                        continue;
+                    }
                 }
             }
 
@@ -1941,7 +2034,7 @@ impl ExInCounter {
                 Some(_) => {
                     raw_barcode_boundary
                         && !cell_batch_bcs.is_empty()
-                        && (cell_batch_bcs.len() >= cell_batch_size
+                        && (cell_batch_bcs.len() >= batch_cap
                             || projected_memory.estimated_bytes()
                                 >= batch_memory.effective_limit / 2)
                 }
@@ -1962,7 +2055,12 @@ impl ExInCounter {
                                 next_cell_key.as_ref().unwrap().len(),
                             ));
                 }
-                flush_memory.check("read_buffer")?;
+                if let Err(error) = flush_memory.check("read_buffer") {
+                    let keep = batch_raw_barcodes - 1;
+                    batch_cap = fewer_barcodes(error, keep, &cell_batch_order[0])?;
+                    rewind = true;
+                    continue;
+                }
                 let batch_read_bytes = flush_memory.read_bytes;
                 let batch_dense_bytes = batch_memory.dense_bytes;
                 let effective_limit = batch_memory.effective_limit;
@@ -1989,7 +2087,7 @@ impl ExInCounter {
                     })
                     .collect::<anyhow::Result<_>>()?;
 
-                match self.count_cell_batch_partitions(
+                let mut counted = self.count_cell_batch_partitions(
                     counting_pool.as_ref(),
                     &cell_batch_order,
                     &cell_batch_group_cell_counts,
@@ -1997,7 +2095,24 @@ impl ExInCounter {
                     &mut reads_to_count,
                     flush_memory,
                     &cell_batch_diagnostics,
-                ) {
+                );
+                // Workers split the evidence budget: retry with all of it, so batches
+                // (and with them the output) are the same as with one thread.
+                if self.retry_one_worker
+                    && counting_pool.is_some()
+                    && matches!(&counted, Err(e) if e.to_string().contains("component=molecule_evidence"))
+                {
+                    counted = self.count_cell_batch_partitions(
+                        None,
+                        &cell_batch_order,
+                        &cell_batch_group_cell_counts,
+                        &cell_order,
+                        &mut reads_to_count,
+                        flush_memory,
+                        &cell_batch_diagnostics,
+                    );
+                }
+                match counted {
                     Ok((parts, batch_diagnostics)) => {
                         if !self.filter_mode {
                             warn!("The barcode selection mode is off, no cell events will be identified by <80 counts");
@@ -2023,30 +2138,11 @@ impl ExInCounter {
                             })?;
                         }
                     }
-                    Err(error)
-                        if cell_batch_size > 1
-                            && cell_batch_bcs.len() > 1
-                            && error.to_string().contains("component=molecule_evidence") =>
-                    {
-                        cell_batch.clear();
-                        cell_batch_bcs.clear();
-                        if !self.filter_mode {
-                            warn!("The barcode selection mode is off, no cell events will be identified by <80 counts");
-                        }
-                        self.count_raw_barcode_groups(
-                            &cell_batch_order,
-                            &cell_batch_end_offsets,
-                            &mut reads_to_count,
-                            flush_memory,
-                            batch_read_bytes,
-                            records_processed,
-                            &mut completed_barcodes,
-                            &mut completed_cells,
-                            count_started,
-                            &mut progress,
-                            &mut emit,
-                            &mut cell_batch_diagnostics,
-                        )?;
+                    Err(error) if error.to_string().contains("count memory budget exceeded") => {
+                        let keep = batch_raw_barcodes / 2;
+                        batch_cap = fewer_barcodes(error, keep, &cell_batch_order[0])?;
+                        rewind = true;
+                        continue;
                     }
                     Err(error) => return Err(error),
                 }
@@ -2054,8 +2150,9 @@ impl ExInCounter {
                 cell_batch_bcs.clear();
                 cell_batch_order.clear();
                 cell_batch_group_cell_counts.clear();
-                cell_batch_end_offsets.clear();
                 cell_batch_diagnostics.clear();
+                batch_start = next_record_offset;
+                batch_cap = cell_batch_size;
                 batch_memory = BatchMemory::new(requested_limit_bytes, effective_limit);
                 reset_read_buffer(&mut reads_to_count, effective_limit);
                 for fi in self.feature_indexes.values_mut() {
@@ -2093,15 +2190,24 @@ impl ExInCounter {
                         cell_batch.len().saturating_add(usize::from(new_cell)),
                         self.logic.layers().len(),
                     );
-                    batch_memory.check("cell_keys_and_dense_scratch")?;
-                    batch_memory.read_bytes = batch_memory
-                        .read_bytes
-                        .saturating_add(estimated_read_bytes(&r));
-                    batch_memory.check("read_buffer")?;
+                    let over = batch_memory
+                        .check("cell_keys_and_dense_scratch")
+                        .and_then(|()| {
+                            batch_memory.read_bytes = batch_memory
+                                .read_bytes
+                                .saturating_add(estimated_read_bytes(&r));
+                            batch_memory.check("read_buffer")
+                        });
+                    if let Err(error) = over {
+                        let earlier =
+                            cell_batch_bcs.len() - usize::from(cell_batch_bcs.contains(&r.bc));
+                        batch_cap = fewer_barcodes(error, earlier, &r.bc)?;
+                        rewind = true;
+                        continue;
+                    }
                     if cell_batch_bcs.insert(r.bc.clone()) {
                         cell_batch_order.push(r.bc.clone());
                         cell_batch_group_cell_counts.push(0);
-                        cell_batch_end_offsets.push(0);
                         cell_batch_diagnostics.push(DiagnosticsDelta::default());
                         if pending_diagnostics.has_observations() {
                             let last = cell_batch_diagnostics.last_mut().unwrap();
@@ -2345,13 +2451,25 @@ impl ExInCounter {
             "count memory budget exceeded: component=parallel_partition_buffers estimated_bytes={fixed_bytes} effective_limit_bytes={}; checkpoints retained",
             memory.effective_limit
         );
-        let evidence_per_worker = (memory.effective_limit - fixed_bytes) / worker_count;
-        for (_, _, worker, _) in &mut tasks {
+        // Evidence is held one barcode at a time, so each worker's share follows its
+        // largest barcode: a heavy cell then does not overflow an equal split.
+        let largest = |&(start, end): &(usize, usize)| {
+            groups
+                .iter()
+                .filter(|group| group.0 >= start && group.1 <= end)
+                .map(|group| group.1 - group.0)
+                .max()
+                .unwrap_or(1) as u128
+        };
+        let weights: Vec<u128> = tasks.iter().map(|task| largest(&task.0)).collect();
+        let total: u128 = weights.iter().sum();
+        let evidence = (memory.effective_limit - fixed_bytes) as u128;
+        for ((_, _, worker, _), weight) in tasks.iter_mut().zip(weights) {
             worker.effective_limit = worker
                 .dense_bytes
                 .saturating_add(worker.cell_key_bytes)
                 .saturating_add(worker.checkpoint_bytes)
-                .saturating_add(evidence_per_worker);
+                .saturating_add((evidence * weight / total) as usize);
         }
 
         let mut read_chunks = Vec::with_capacity(worker_count);
@@ -2408,139 +2526,6 @@ impl ExInCounter {
             parts.push((layers, cells));
         }
         Ok((parts, diagnostics))
-    }
-
-    #[cfg(feature = "bam")]
-    #[allow(clippy::too_many_arguments)]
-    fn count_raw_barcode_groups(
-        &mut self,
-        barcode_order: &[String],
-        end_offsets: &[u64],
-        reads: &mut [Read],
-        memory: BatchMemory,
-        batch_read_bytes: usize,
-        records_processed: u64,
-        completed_barcodes: &mut u64,
-        completed_cells: &mut u64,
-        count_started: Instant,
-        progress: &mut Option<&mut dyn FnMut(CountProgress) -> anyhow::Result<()>>,
-        emit: &mut impl FnMut(
-            Vec<(crate::count_checkpoint::DenseLayers, Vec<String>)>,
-            u64,
-            DiagnosticsDelta,
-        ) -> anyhow::Result<()>,
-        group_diagnostics: &mut [DiagnosticsDelta],
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            barcode_order.len() == end_offsets.len(),
-            "raw-barcode group cursor mismatch"
-        );
-        let order_by_barcode: HashMap<_, _> = barcode_order
-            .iter()
-            .enumerate()
-            .map(|(index, barcode)| (barcode.as_str(), index))
-            .collect();
-        // position within barcode: sample columns of a retried barcode follow this order
-        reads.sort_by(|a, b| {
-            (&a.bc, &a.chrom, a.start(), a.end()).cmp(&(&b.bc, &b.chrom, b.start(), b.end()))
-        });
-        let mut ranges = Vec::with_capacity(barcode_order.len());
-        let retry_index_bytes = barcode_order.len().saturating_mul(
-            std::mem::size_of::<(&str, usize)>().saturating_add(std::mem::size_of::<(
-                usize,
-                usize,
-                usize,
-            )>()),
-        );
-        let mut start = 0;
-        while start < reads.len() {
-            let barcode = reads[start].bc.as_str();
-            let order = *order_by_barcode
-                .get(barcode)
-                .ok_or_else(|| anyhow::anyhow!("missing raw-barcode group {barcode:?}"))?;
-            let mut end = start + 1;
-            while end < reads.len() && reads[end].bc == barcode {
-                end += 1;
-            }
-            ranges.push((order, start, end));
-            start = end;
-        }
-        ranges.sort_unstable_by_key(|(order, _, _)| *order);
-        anyhow::ensure!(
-            ranges.len() == barcode_order.len(),
-            "raw-barcode group count differs from buffered reads"
-        );
-
-        for (order, start, end) in ranges {
-            for index in self.feature_indexes.values_mut() {
-                index.reset();
-            }
-            for index in self.mask_indexes.values_mut() {
-                index.reset();
-            }
-            let mut cell_indices = HashMap::new();
-            for read in &reads[start..end] {
-                let cell = format!("{}|{}", read.sample, read.bc);
-                if !cell_indices.contains_key(&cell) {
-                    let index = cell_indices.len();
-                    cell_indices.insert(cell, index);
-                }
-            }
-            let mut indexed_cells: Vec<_> = cell_indices
-                .drain()
-                .map(|(cell, index)| (index, cell))
-                .collect();
-            indexed_cells.sort_unstable_by_key(|(index, _)| *index);
-            let cells: Vec<_> = indexed_cells.into_iter().map(|(_, cell)| cell).collect();
-            let mut group_memory = memory;
-            group_memory.read_bytes = batch_read_bytes;
-            group_memory.evidence_bytes = 0;
-            group_memory.cell_key_bytes = group_memory
-                .cell_key_bytes
-                .saturating_add(retry_index_bytes);
-            group_memory.dense_bytes =
-                estimated_dense_bytes(self.geneid2ix.len(), cells.len(), self.logic.layers().len());
-            group_memory.checkpoint_bytes = estimated_checkpoint_bytes(
-                group_memory.cell_key_bytes,
-                cells.len(),
-                self.logic.layers().len(),
-            );
-            let diagnostics = group_diagnostics
-                .get_mut(order)
-                .context("missing diagnostics for raw barcode retry group")?;
-            let (mut layers, mut output_cells) = self.count_cell_batch_inner(
-                &cells,
-                &mut reads[start..end],
-                group_memory,
-                diagnostics,
-            )?;
-            self.filter_output_cells(&mut layers, &mut output_cells, diagnostics)?;
-            let emitted_cells = output_cells.len();
-            let cursor = end_offsets[order];
-            emit(
-                vec![(layers, output_cells)],
-                cursor,
-                std::mem::take(diagnostics),
-            )?;
-            *completed_barcodes = completed_barcodes.saturating_add(1);
-            *completed_cells = completed_cells.saturating_add(emitted_cells as u64);
-            if let Some(callback) = progress.as_mut() {
-                (**callback)(CountProgress {
-                    records_processed,
-                    completed_barcodes: *completed_barcodes,
-                    completed_cells: *completed_cells,
-                    active_barcodes: 1,
-                    active_cells: emitted_cells,
-                    active_records: end - start,
-                    estimated_read_bytes: batch_read_bytes,
-                    estimated_dense_bytes: group_memory.dense_bytes,
-                    elapsed_seconds: count_started.elapsed().as_secs_f64(),
-                    cursor,
-                    batch_committed: true,
-                })?;
-            }
-        }
-        Ok(())
     }
 
     /// Counts one raw barcode at a time: molecules never span raw barcodes, so
@@ -2607,6 +2592,7 @@ impl ExInCounter {
         cursors: &mut IndexCursors<'a>,
     ) -> anyhow::Result<HashMap<String, CompactMolitem>> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
+        let mut umi_genes = self.experimental_gene_umi.then(UmiGenes::new);
         // sort references: moving whole `Read`s is a visible cost
         let mut sorted: Vec<&Read> = reads_to_count.iter().collect();
         sorted.sort_by(|a, b| (&a.chrom, a.start(), a.end()).cmp(&(&b.chrom, b.start(), b.end())));
@@ -2640,7 +2626,13 @@ impl ExInCounter {
             if !mappings_record.is_empty() {
                 diagnostics.mapped_alignment(Some(sample))?;
                 let bcumi = [&r.sample, "|", &r.bc, "$", &r.umi].concat();
-                add_evidence(&mut molitems, bcumi, mappings_record, &mut memory)?;
+                self.add_read(
+                    &mut molitems,
+                    &mut umi_genes,
+                    bcumi,
+                    mappings_record,
+                    &mut memory,
+                )?;
                 mapped_count += 1;
             } else {
                 no_overlap_count += 1;
@@ -2664,6 +2656,7 @@ impl ExInCounter {
         cursors: &mut IndexCursors<'a>,
     ) -> anyhow::Result<HashMap<String, CompactMolitem>> {
         let mut molitems: HashMap<String, CompactMolitem> = HashMap::new();
+        let mut umi_genes = self.experimental_gene_umi.then(UmiGenes::new);
         // sort references: moving whole `Read`s is a visible cost
         let mut sorted: Vec<&Read> = reads_to_count.iter().collect();
         sorted.sort_by(|a, b| (&a.chrom, a.start(), a.end()).cmp(&(&b.chrom, b.start(), b.end())));
@@ -2706,7 +2699,13 @@ impl ExInCounter {
             }
             if !mappings_record.is_empty() {
                 let bcumi = [&r.sample, "|", &r.bc, "$", &r.umi].concat();
-                add_evidence(&mut molitems, bcumi, mappings_record, &mut memory)?;
+                self.add_read(
+                    &mut molitems,
+                    &mut umi_genes,
+                    bcumi,
+                    mappings_record,
+                    &mut memory,
+                )?;
             }
         }
         trace!("{repeats_reads_count} reads not considered because fully enclosed in repeat masked regions");
@@ -2772,6 +2771,69 @@ impl ExInCounter {
         }
         trace!("{repeats_reads_count} reads in repeat masked regions");
         Ok(molitems)
+    }
+
+    /// Adds a read to its molecule. With `umi_genes`, the reads of one cell and UMI
+    /// form one molecule per set of overlapping compatible genes; a read compatible
+    /// with genes of two molecules joins them into one with no common transcript.
+    #[cfg(feature = "bam")]
+    fn add_read(
+        &self,
+        molitems: &mut HashMap<String, CompactMolitem>,
+        umi_genes: &mut Option<UmiGenes>,
+        bcumi: String,
+        mapping: Vec<CompactSegmentMatch>,
+        memory: &mut BatchMemory,
+    ) -> anyhow::Result<()> {
+        let Some(umi_genes) = umi_genes else {
+            return add_evidence(molitems, bcumi, mapping, memory);
+        };
+        let mut genes: Vec<usize> = mapping
+            .iter()
+            .filter_map(|m| m.feature.transcript_model_idx)
+            .filter_map(|i| self.geneid2ix.get(&self.tms_flat[i].geneid).copied())
+            .collect();
+        genes.sort_unstable();
+        genes.dedup();
+        let Some(&first) = genes.first() else {
+            return Ok(());
+        };
+        if !umi_genes.contains_key(&bcumi) {
+            memory.charge(std::mem::size_of::<(String, Vec<GeneMolecule>)>() + bcumi.len());
+        }
+        let molecules = umi_genes.entry(bcumi.clone()).or_default();
+        let mut overlapping = molecules
+            .iter()
+            .enumerate()
+            .filter(|(_, (held, _))| held.iter().any(|g| genes.binary_search(g).is_ok()))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        let Some(keep) = (!overlapping.is_empty()).then(|| overlapping.remove(0)) else {
+            // Molecules hold disjoint genes, so a new one's first gene is a unique name.
+            let name = format!("{bcumi}${first}");
+            memory.charge(std::mem::size_of::<GeneMolecule>() + name.len() + 8 * genes.len());
+            molecules.push((genes, name.clone()));
+            return add_evidence(molitems, name, mapping, memory);
+        };
+        let joined = !overlapping.is_empty();
+        for i in overlapping.into_iter().rev() {
+            let (held, name) = molecules.remove(i);
+            genes.extend(held);
+            molitems.remove(&name);
+        }
+        let (held, name) = &mut molecules[keep];
+        let before = held.len();
+        held.append(&mut genes);
+        held.sort_unstable();
+        held.dedup();
+        memory.charge(8 * held.len().saturating_sub(before));
+        if joined {
+            // The joined molecules had no transcript in common.
+            if let Some(molecule) = molitems.get_mut(name) {
+                molecule.reject();
+            }
+        }
+        add_evidence(molitems, name.clone(), mapping, memory)
     }
 
     /// Adds one raw barcode's molecules to the batch columns; returns the rejected count.
@@ -2966,6 +3028,13 @@ fn aux_to_i64(aux: noodles_sam::alignment::record::data::field::Value) -> i64 {
     }
 }
 
+/// `ACGT` for `ACGT-1`: the barcode without its numeric GEM-group suffix, if it has one.
+#[cfg(feature = "bam")]
+fn gem_stem(bc: &str) -> Option<&str> {
+    let (stem, well) = bc.rsplit_once('-')?;
+    (!well.is_empty() && well.bytes().all(|b| b.is_ascii_digit())).then_some(stem)
+}
+
 #[cfg(feature = "bam")]
 fn aux_to_string(aux: noodles_sam::alignment::record::data::field::Value) -> String {
     use noodles_sam::alignment::record::data::field::Value;
@@ -3016,12 +3085,38 @@ mod tests {
             (0, 4),
             (4, 8),
         ];
-        let expected = (vec![(103, 117), (138, 148)], true, 3, 8);
+        // BAM POS is the first aligned base: the leading clip must not move it.
+        let expected = (vec![(100, 114), (135, 145)], true, 3, 8);
         assert_eq!(ExInCounter::parse_cigar_tuple(&cigar, 100), expected);
         assert_eq!(
             ExInCounter::parse_cigar_ops(cigar.into_iter(), 100),
             expected
         );
+    }
+
+    #[test]
+    fn repeat_mask_intervals_do_not_leak_across_strands_or_chromosomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let gtf = dir.path().join("rmsk.gtf");
+        let line = |chrom, start, end, strand| {
+            format!("{chrom}\tt\texon\t{start}\t{end}\t.\t{strand}\t.\tx\n")
+        };
+        std::fs::write(
+            &gtf,
+            line("chr1", 1000, 2000, "-")
+                + &line("chr1", 100, 200, "+")
+                + &line("chr2", 900, 950, "+"),
+        )
+        .unwrap();
+        let mut counter = make_counter();
+        counter.read_repeats(gtf.to_str().unwrap(), 0).unwrap();
+        for (key, span) in [("1-", (1000, 2000)), ("1+", (100, 200)), ("2+", (900, 950))] {
+            let got: Vec<_> = counter.mask_ivls_by_chromstrand[key]
+                .iter()
+                .map(|f| (f.start, f.end))
+                .collect();
+            assert_eq!(got, [span], "{key}");
+        }
     }
 
     // ── default tag names ─────────────────────────────────────────────────────
@@ -3179,6 +3274,13 @@ mod tests {
         assert!(add_evidence(&mut molitems, "b".into(), mapping(1), &mut tiny).is_err());
     }
 }
+
+/// The compatible genes (sorted indices) and key of one molecule of a UMI.
+#[cfg(feature = "bam")]
+type GeneMolecule = (Vec<usize>, String);
+/// The molecules of each `(sample, cell, UMI)`; only kept when splitting by gene.
+#[cfg(feature = "bam")]
+type UmiGenes = HashMap<String, Vec<GeneMolecule>>;
 
 /// Adds one read's evidence to its molecule and charges the heap retained, twice
 /// over for hash-table growth, allocator slack and the molecule being materialized.

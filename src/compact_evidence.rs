@@ -61,6 +61,12 @@ impl CompactMolitem {
         self.mappings = Some(existing);
     }
 
+    /// Leaves the molecule with no compatible transcript, whatever is added later.
+    pub(crate) fn reject(&mut self) {
+        self.mappings = Some(Vec::new());
+        self.transcript_indices = Vec::new();
+    }
+
     /// Heap held by the evidence, for the counting memory estimate.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.mappings.as_ref().map_or(0, |mappings| {
