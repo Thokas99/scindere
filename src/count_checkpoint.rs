@@ -12,7 +12,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
 
 pub type DenseLayers = HashMap<String, Array2<u32>>;
@@ -248,8 +247,16 @@ fn charge_sparse_decode(used: &mut usize, bytes: usize, max_bytes: usize) -> Res
     check_sparse_decode_limit(*used, max_bytes)
 }
 
-/// Counted batches not yet on disk: the next shard, encoded but not compressed.
-/// A kill loses them and a resume counts them again.
+/// Saves per source: each time counting passes this share of the sorted BAM.
+const SAVES_PER_SOURCE: u64 = 4;
+/// A shard written, but not yet synced or named in the manifest.
+struct Sealed {
+    info: BatchInfo,
+    source: usize,
+    offset: u64,
+    diagnostics_offset: Option<u64>,
+}
+/// Counted batches not yet written: the next shard, encoded but not compressed.
 struct Pending {
     source: usize,
     offset: u64,
@@ -277,10 +284,11 @@ pub struct Checkpoint {
     pub manifest: Manifest,
     _lock: Option<File>,
     diagnostics_writer: Option<File>,
-    /// Zero writes every batch at once.
-    pub(crate) commit_every: Duration,
-    committed_at: Option<Instant>,
+    /// Size of the BAM being counted; zero saves after every batch.
+    pub(crate) source_bytes: u64,
     pending: Option<Pending>,
+    /// What a kill loses, with `pending`: a resume counts it again.
+    sealed: Vec<Sealed>,
 }
 /// A run that stops with an error keeps what it had counted.
 impl Drop for Checkpoint {
@@ -327,9 +335,9 @@ impl Checkpoint {
             },
             _lock: Some(lock),
             diagnostics_writer: Some(diagnostics_writer),
-            commit_every: Duration::ZERO,
-            committed_at: None,
+            source_bytes: 0,
             pending: None,
+            sealed: vec![],
         };
         out.save_metadata()?;
         out.save()?;
@@ -415,9 +423,9 @@ impl Checkpoint {
             manifest,
             _lock: None,
             diagnostics_writer: None,
-            commit_every: Duration::ZERO,
-            committed_at: None,
+            source_bytes: 0,
             pending: None,
+            sealed: vec![],
         })
     }
     pub fn resume(root: &Path, metadata: &Metadata) -> Result<Self> {
@@ -470,6 +478,10 @@ impl Checkpoint {
         Ok(())
     }
     fn save(&self) -> Result<()> {
+        // The ledger must be durable before a manifest points into it.
+        if let Some(ledger) = &self.diagnostics_writer {
+            ledger.sync_all()?;
+        }
         let partial = self
             .root
             .join(format!("manifest-{:016x}.partial", rand::random::<u64>()));
@@ -637,7 +649,7 @@ impl Checkpoint {
                 || p.rows + rows > 100_000
                 || p.read_bytes(meta) + batch.read_bytes(meta) > cap
         }) {
-            self.flush()?;
+            self.seal()?;
         }
         match &mut self.pending {
             None => self.pending = Some(batch),
@@ -660,30 +672,59 @@ impl Checkpoint {
                 }
             }
         }
-        let due = self
-            .committed_at
-            .is_none_or(|at| at.elapsed() >= self.commit_every);
         let meta = &self.manifest.metadata;
-        if due
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.read_bytes(meta) >= cap)
-        {
+        let full = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.read_bytes(meta) >= cap);
+        // Compared with the offset on disk, so a resume keeps the same marks.
+        let mark = |offset: u64| {
+            (offset >> 16).saturating_mul(SAVES_PER_SOURCE) / self.source_bytes.max(1)
+        };
+        let saved = self.manifest.sources[source].offset;
+        if self.source_bytes == 0 || mark(offset).min(SAVES_PER_SOURCE - 1) > mark(saved) {
             self.flush()?;
+        } else if full {
+            self.seal()?;
         }
         Ok(())
     }
-    /// Writes the held-back batches as one shard. They are dropped if that fails.
+    /// Saves everything counted so far. What was not yet saved is dropped if that fails.
     pub(crate) fn flush(&mut self) -> Result<()> {
+        self.seal()?;
+        if self.sealed.is_empty() {
+            return Ok(());
+        }
+        self.adopt_sealed()?;
+        self.save()
+    }
+    /// Syncs the sealed shards and enters them in the manifest, for `save` to publish.
+    fn adopt_sealed(&mut self) -> Result<()> {
+        let sealed = std::mem::take(&mut self.sealed);
+        if sealed.is_empty() {
+            return Ok(());
+        }
+        for shard in &sealed {
+            File::open(self.root.join(&shard.info.file))?.sync_all()?;
+        }
+        File::open(&self.root)?.sync_all()?;
+        for shard in sealed {
+            match shard.diagnostics_offset {
+                Some(offset) => self.manifest.diagnostics_offset = Some(offset),
+                None => self.manifest.diagnostics_complete = false,
+            }
+            self.manifest.sources[shard.source].offset = shard.offset;
+            self.manifest.batches.push(shard.info);
+        }
+        Ok(())
+    }
+    /// Writes the pending batches as one shard, without syncing it.
+    fn seal(&mut self) -> Result<()> {
         let Some(pending) = self.pending.take() else {
             return Ok(());
         };
-        let file = format!(
-            "batch-{:08}-{:016x}.gz",
-            self.manifest.batches.len(),
-            rand::random::<u64>()
-        );
+        let index = self.manifest.batches.len() + self.sealed.len();
+        let file = format!("batch-{:08}-{:016x}.gz", index, rand::random::<u64>());
         let partial = self.root.join(format!("{file}.partial"));
         let mut w = GzEncoder::new(
             BufWriter::new(
@@ -700,35 +741,35 @@ impl Checkpoint {
         for layer in &pending.layers {
             w.write_all(layer)?;
         }
-        let mut w = w.finish()?;
-        w.flush()?;
-        w.get_ref().sync_all()?;
+        w.finish()?.flush()?;
         fs::rename(&partial, self.root.join(&file))?;
-        File::open(&self.root)?.sync_all()?;
-        if let Some(diagnostics) = pending.diagnostics {
-            let record = LedgerRecord::Batch {
-                schema_version: CHECKPOINT_DIAGNOSTICS_SCHEMA_VERSION,
-                checkpoint_id: self.manifest.diagnostics_id.clone().context(
-                    "checkpoint diagnostics ledger is unavailable; resume the checkpoint first",
-                )?,
-                batch_index: self.manifest.batches.len(),
-                source_index: pending.source,
-                offset: pending.offset,
-                diagnostics,
-            };
-            self.manifest.diagnostics_offset = Some(self.append_diagnostics_record(&record)?);
-        } else {
-            self.manifest.diagnostics_complete = false;
-        }
-        self.manifest.batches.push(BatchInfo {
-            file,
-            rows: pending.rows,
-            nnz: pending.nnz,
-            totals: pending.totals,
+        let diagnostics_offset = match pending.diagnostics {
+            Some(diagnostics) => {
+                let record = LedgerRecord::Batch {
+                    schema_version: CHECKPOINT_DIAGNOSTICS_SCHEMA_VERSION,
+                    checkpoint_id: self.manifest.diagnostics_id.clone().context(
+                        "checkpoint diagnostics ledger is unavailable; resume the checkpoint first",
+                    )?,
+                    batch_index: index,
+                    source_index: pending.source,
+                    offset: pending.offset,
+                    diagnostics,
+                };
+                Some(self.append_diagnostics_record(&record)?)
+            }
+            None => None,
+        };
+        self.sealed.push(Sealed {
+            info: BatchInfo {
+                file,
+                rows: pending.rows,
+                nnz: pending.nnz,
+                totals: pending.totals,
+            },
+            source: pending.source,
+            offset: pending.offset,
+            diagnostics_offset,
         });
-        self.manifest.sources[pending.source].offset = pending.offset;
-        self.save()?;
-        self.committed_at = Some(Instant::now());
         Ok(())
     }
     pub fn finish_source(&mut self, source: usize) -> Result<()> {
@@ -751,7 +792,8 @@ impl Checkpoint {
             self._lock.is_some() && source < self.manifest.sources.len(),
             "invalid counting source"
         );
-        self.flush()?;
+        self.seal()?;
+        self.adopt_sealed()?;
         if let Some(diagnostics) = diagnostics {
             let record = LedgerRecord::SourceFinished {
                 schema_version: CHECKPOINT_DIAGNOSTICS_SCHEMA_VERSION,
@@ -821,7 +863,6 @@ impl Checkpoint {
         );
         writer.write_all(&encoded)?;
         writer.write_all(b"\n")?;
-        writer.sync_all()?;
         Ok(writer.seek(SeekFrom::End(0))?)
     }
     pub fn read_batch(&self, index: usize) -> Result<SparseBatch> {
@@ -978,21 +1019,45 @@ mod tests {
             .collect()
     }
 
+    /// A virtual position `percent` of the way through a 100-byte BAM.
+    fn at(percent: u64) -> u64 {
+        percent << 16
+    }
+
+    fn saved(root: &Path) -> (u64, usize) {
+        let disk = Checkpoint::open(root).unwrap();
+        (
+            disk.manifest.sources[0].offset >> 16,
+            disk.manifest.rows().unwrap(),
+        )
+    }
+
     #[test]
-    fn an_error_exit_keeps_the_held_back_batches() {
+    fn saves_each_quarter_and_a_resume_keeps_the_marks() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("counts");
         let mut c = Checkpoint::create(&root, many_genes()).unwrap();
-        c.commit_every = Duration::from_secs(3600);
-        for (offset, key) in [(1, "|a"), (2, "|b")] {
-            c.commit_batch(0, offset, &one_cell(), &[key.into()])
+        c.source_bytes = 100;
+        let commit = |c: &mut Checkpoint, percent| {
+            c.commit_batch(0, at(percent), &one_cell(), &[format!("|{percent}")])
                 .unwrap();
-        }
-        assert_eq!(c.manifest.sources[0].offset, 1);
+            saved(&c.root)
+        };
+        assert_eq!(commit(&mut c, 10), (0, 0));
+        assert_eq!(commit(&mut c, 24), (0, 0));
+        assert_eq!(commit(&mut c, 27), (27, 3));
+        assert_eq!(commit(&mut c, 40), (27, 3));
+        // An error exit keeps what is held.
         drop(c);
-        let disk = Checkpoint::open(&root).unwrap();
-        assert_eq!(disk.manifest.sources[0].offset, 2);
-        assert_eq!(disk.manifest.rows().unwrap(), 2);
+        assert_eq!(saved(&root), (40, 4));
+        let mut c = Checkpoint::resume(&root, &many_genes()).unwrap();
+        c.source_bytes = 100;
+        assert_eq!(commit(&mut c, 49), (40, 4));
+        assert_eq!(commit(&mut c, 50), (50, 6));
+        assert_eq!(commit(&mut c, 76), (76, 7));
+        assert_eq!(commit(&mut c, 99), (76, 7));
+        c.finish_source(0).unwrap();
+        assert_eq!(saved(&root), (99, 8));
     }
 
     #[test]
@@ -1000,38 +1065,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("counts");
         let mut c = Checkpoint::create(&root, many_genes()).unwrap();
-        c.commit_every = Duration::from_secs(3600);
+        c.source_bytes = u64::MAX;
         for i in 0..100 {
             c.commit_batch(0, i, &one_cell(), &[format!("|{i}")])
                 .unwrap();
         }
+        // Full shards are written but not yet saved.
+        assert_eq!(saved(&root), (0, 0));
         c.finish_source(0).unwrap();
         assert!((2..50).contains(&c.manifest.batches.len()));
+        assert_eq!(saved(&root), (0, 100));
         // 100 genes x 3 layers x 8 bytes of dense scratch, plus the fixed overhead.
         for i in 0..c.manifest.batches.len() {
             c.read_batch_with_limit(i, 64 * 1024 + 2400).unwrap();
         }
-    }
-
-    #[test]
-    fn held_back_batches_are_written_as_one_shard() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("counts");
-        let mut c = Checkpoint::create(&root, many_genes()).unwrap();
-        c.commit_every = Duration::from_secs(3600);
-        let layers = one_cell();
-        for (offset, key) in [(1, "|a"), (2, "|b"), (3, "|c")] {
-            c.commit_batch(0, offset, &layers, &[key.into()]).unwrap();
-        }
-        // The first batch is written at once, the other two wait.
-        let disk = &Checkpoint::open(&root).unwrap().manifest;
-        assert_eq!((disk.batches.len(), disk.sources[0].offset), (1, 1));
-        c.finish_source(0).unwrap();
-        let disk = Checkpoint::open(&root).unwrap();
-        assert_eq!(disk.manifest.sources[0].offset, 3);
-        assert_eq!(disk.manifest.batches[1].totals, [2, 2, 2]);
-        assert_eq!(disk.read_batch(1).unwrap().keys, ["|b", "|c"]);
-        assert_eq!(disk.read_batch(1).unwrap().layers[2][1], [(0, 1)]);
+        assert_eq!(c.read_batch(0).unwrap().layers[2][0], [(0, 1)]);
+        crate::diagnostics::build_report(&c).unwrap();
     }
 
     #[test]

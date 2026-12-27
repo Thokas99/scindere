@@ -67,6 +67,8 @@ A checkpoint is a directory with metadata, a manifest, compressed sparse count s
 - the same tags, logic, UMI, filtering, and identifier settings
 - the sorted BAM left by the unfinished run, unchanged. A finished run has deleted it: use `write-output`
 
+Counting saves the checkpoint at every 25% of the sorted BAM, and when it stops with an error. A killed run loses about 25% of counting and recounts it on resume.
+
 You may change the worker count, batch size and memory limit. Resume validates every committed shard before it continues. A lock stops two processes from counting into one checkpoint.
 
 **Export** does not need the inputs. [`write-output`](../getting-started/quick-start.md#resume-or-export) reads completed checkpoints in format 1 or 2, including those from earlier builds and from `velocyto-rs-lite`.

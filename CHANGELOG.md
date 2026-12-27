@@ -6,7 +6,7 @@ Released 2026-12-27. Counts, cell IDs and the checkpoint format are unchanged.
 
 - Every GTF input, including `--mask`, may be gzip or bgzip compressed.
 - H5AD `obs` gains `unspliced_fraction` and `ambiguous_fraction`: each cell's share of spliced + unspliced + ambiguous.
-- Counting saves its checkpoint at most every 5 seconds (sooner when many counts are waiting) instead of after every batch, which removes most disk syncs. A killed run recounts at most that and the batch in progress.
+- Counting saves its checkpoint at 25, 50, 75 and 100% of the sorted BAM instead of after every batch, which removes most disk syncs. A killed run loses about 25% of counting and recounts it.
 - As with any new version, a 0.4.1 checkpoint cannot be resumed; `write-output` still exports completed ones.
 
 ## Scindere 0.4.1 - faster sort, no temporary files left

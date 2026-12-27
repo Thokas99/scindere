@@ -707,9 +707,6 @@ pub(crate) fn run_inner_with_options(
         Checkpoint::create(&root, metadata)?
     };
     log::info!("Persistent counting checkpoint: {}", root.display());
-    // Each commit is five syncs and a manifest rewrite, so small batches share one.
-    // A kill then recounts at most this much, plus the batch in progress.
-    checkpoint.commit_every = std::time::Duration::from_secs(5);
     // From here a stopped run resumes, and needs the copy to do so.
     sorted_copies.iter_mut().for_each(|copy| copy.keep = true);
     let mut checkpoint_commits = checkpoint.manifest.batches.len() as u64;
@@ -736,6 +733,8 @@ pub(crate) fn run_inner_with_options(
             continue;
         }
         let offset = checkpoint.manifest.sources[source].offset;
+        // Saves are placed by position in this file.
+        checkpoint.source_bytes = std::fs::metadata(bam)?.len();
         let committed = std::cell::Cell::new(false);
         if telemetry.is_some() {
             let mut commits = checkpoint_commits;
@@ -773,9 +772,9 @@ pub(crate) fn run_inner_with_options(
                             Ok(())
                         },
                     )?;
-                // The held-back batches get their log line and commit event too.
+                // The last save gets its log line and commit event too.
                 let before = checkpoint.manifest.batches.len();
-                checkpoint.flush()?;
+                checkpoint.finish_source_with_diagnostics(source, &tail_diagnostics)?;
                 if log_commits(&checkpoint, before) {
                     if let Some(mut stats) = last {
                         stats.batch_committed = true;
@@ -785,7 +784,6 @@ pub(crate) fn run_inner_with_options(
                         commits += 1;
                     }
                 }
-                checkpoint.finish_source_with_diagnostics(source, &tail_diagnostics)?;
             }
             checkpoint_commits = commits;
         } else {
@@ -811,9 +809,8 @@ pub(crate) fn run_inner_with_options(
                     },
                 )?;
             let before = checkpoint.manifest.batches.len();
-            checkpoint.flush()?;
-            log_commits(&checkpoint, before);
             checkpoint.finish_source_with_diagnostics(source, &tail_diagnostics)?;
+            log_commits(&checkpoint, before);
         }
         telemetry_best_effort(telemetry, |telemetry| {
             telemetry.source_complete(source, checkpoint.manifest.batches.len())

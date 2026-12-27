@@ -37,7 +37,7 @@ It needs Rust 1.89 or newer. Read [installation](docs/getting-started/installati
 
 An H5AD file for Scanpy and scVelo, with `spliced`, `unspliced` and `ambiguous` layers, per-cell unspliced and ambiguous fractions, and a JSON report of what was filtered. See [output](docs/user-guide/output.md).
 
-Counts are saved to a checkpoint every few seconds. An interrupted run can resume, and a finished one can be exported again without the BAM.
+Counts are saved to a checkpoint at every 25% of counting. An interrupted run can resume, and a finished one can be exported again without the BAM.
 
 </div>
 <div markdown>
