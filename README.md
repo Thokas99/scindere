@@ -60,7 +60,7 @@ scindere run sample.bam genes.gtf --cb-tag CB --ub-tag UB \
 
 Before you start:
 
-- The GTF must be uncompressed.
+- The GTF may be plain or gzip-compressed (`.gtf.gz`).
 - Scindere writes a temporary barcode-sorted copy of the BAM next to the input, deleted when the run succeeds. That folder
   must be writable and have room for that copy and temporary sort files. Only
   `run -c` (Smart-seq2) skips the copy.
@@ -79,7 +79,8 @@ adata = sc.read_h5ad("results/sample.h5ad")
 adata.layers["spliced"]  # also "unspliced" and "ambiguous"
 ~~~
 
-Genes are indexed by gene ID; gene names are in `adata.var["Gene"]`. The
+Genes are indexed by gene ID; gene names are in `adata.var["Gene"]`.
+`adata.obs` has `unspliced_fraction` and `ambiguous_fraction` for each cell. The
 [quick start](https://thokas99.github.io/scindere/docs/getting-started/quick-start/)
 shows how to check a result and merge the layers into an annotated object.
 

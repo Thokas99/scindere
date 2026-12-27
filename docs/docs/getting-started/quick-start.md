@@ -7,13 +7,8 @@ Take one BAM from inspection to an AnnData object. [Install Scindere](installati
 You need:
 
 - a position-sorted BAM with a cell-barcode tag and a UMI tag
-- an **uncompressed** GTF of the same genome build. A `.gtf.gz` stops the run.
+- a GTF of the same genome build, plain or gzip-compressed (`.gtf.gz`)
 - optionally, a barcode whitelist: one barcode per line, plain text or `.gz`
-
-```sh
-# only if your GTF is compressed
-gunzip -k genes.gtf.gz
-```
 
 ## 1. Inspect the BAM
 
@@ -82,13 +77,13 @@ The run writes:
 A wrong tag or GTF can finish successfully with an empty matrix. Check `rates` in `results/sample.diagnostics.json`:
 
 - `usable_alignment_rate` near 0: see `filtering.input_records_by_reason`
-- `annotation_mapping_rate` near 0: the GTF does not match the BAM, or is compressed
+- `annotation_mapping_rate` near 0: the GTF does not match the BAM
 
 See [troubleshooting](../user-guide/troubleshooting.md#the-matrix-is-empty) for causes.
 
 ## 4. Open in Python
 
-The H5AD file has cells as rows and genes as columns. Genes are indexed by gene ID (`Accession`). Gene names are in `var["Gene"]`.
+The H5AD file has cells as rows and genes as columns. Genes are indexed by gene ID (`Accession`). Gene names are in `var["Gene"]`. `obs` has `unspliced_fraction` and `ambiguous_fraction` for each cell.
 
 ```python
 import scanpy as sc

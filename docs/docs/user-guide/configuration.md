@@ -36,7 +36,7 @@ Without `--sampleid` or `--output`, `run10x` uses the folder name and `runbd` us
 | `--cb-tag TAG` | `run`, `run10x`, `runbd` | Cell-barcode tag. `run` also accepts `--cell-tag` |
 | `--ub-tag TAG` | `run`, `run10x`, `runbd` | UMI tag. `run` also accepts `--umi-tag` |
 | `--sample-tag TAG` | `run`, `runbd` | Tag naming the sample in a multi-sample BAM |
-| `-m, --mask GTF` | counting commands | Intervals to mask, such as repeats |
+| `-m, --mask GTF` | counting commands | Intervals to mask, such as repeats; plain or gzip |
 | `--gtf GTF` | `runbd` | Annotation, instead of the positional argument |
 | `--cb-is-integer` | `run` | Read the cell barcode as an integer label |
 | `--putative-cell-tag TAG` | `run`, `runbd` | Count only reads with value `T`. `runbd` uses `CN`; pass `""` to disable |

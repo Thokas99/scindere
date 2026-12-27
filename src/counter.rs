@@ -10,7 +10,7 @@ use regex::Regex;
 #[cfg(feature = "bam")]
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::BufRead;
+use std::io::{BufRead, BufReader};
 #[cfg(feature = "bam")]
 use std::time::Instant;
 
@@ -759,12 +759,10 @@ impl ExInCounter {
     /// Python: read_repeats
     pub fn read_repeats(&mut self, gtf_file: &str, tolerance: i64) -> anyhow::Result<()> {
         debug!("Reading {gtf_file}, the file will be sorted in memory");
-        let f = std::fs::File::open(gtf_file)
-            .map_err(|e| anyhow::anyhow!("Cannot open GTF {gtf_file}: {e}"))?;
-        let mut gtf_lines: Vec<String> = std::io::BufReader::new(f)
+        let mut gtf_lines: Vec<String> = open_gtf(gtf_file)?
             .lines()
             .collect::<std::io::Result<_>>()
-            .with_context(|| format!("Reading GTF {gtf_file}; if it is compressed, gunzip it"))?;
+            .with_context(|| format!("Reading GTF {gtf_file}"))?;
         gtf_lines.retain(|l| !l.starts_with('#'));
 
         // Schwartzian transform — same rationale as in read_transcriptmodels.
@@ -982,16 +980,11 @@ impl ExInCounter {
         let regex_genename = Regex::new(r#"gene_name "([^"]+)""#).unwrap();
         let regex_exonno = Regex::new(r#"exon_number "*?([\w]+)"#).unwrap();
 
-        let f = std::fs::File::open(gtf_file)
-            .map_err(|e| anyhow::anyhow!("Cannot open GTF {gtf_file}: {e}"))?;
         // Read only exon lines up front: the main loop only uses feature_type == "exon".
         // Filtering during collection avoids allocating ~3× as many Strings for CDS/UTR/gene lines.
-        // 1 MB read buffer reduces syscall overhead for large GTFs.
         let mut raw_lines = Vec::new();
-        for line in std::io::BufReader::with_capacity(1 << 20, f).lines() {
-            let line = line.with_context(|| {
-                format!("Reading GTF {gtf_file}; if it is compressed, gunzip it")
-            })?;
+        for line in open_gtf(gtf_file)?.lines() {
+            let line = line.with_context(|| format!("Reading GTF {gtf_file}"))?;
             if !line.starts_with('#') && line.splitn(4, '\t').nth(2) == Some("exon") {
                 raw_lines.push(line);
             }
@@ -1135,7 +1128,7 @@ impl ExInCounter {
         }
         anyhow::ensure!(
             !self.geneid2ix.is_empty(),
-            "no exon records in GTF {gtf_file}; if it is compressed, gunzip it"
+            "no exon records in GTF {gtf_file}"
         );
 
         debug!(
@@ -2952,6 +2945,19 @@ fn check_bam_eof(
         .finish()
         .with_context(|| format!("BAM read error in {path}"))?;
     Ok(())
+}
+
+/// Opens a GTF, plain or gzip (bgzip and other multi-member files too), told apart by content.
+pub(crate) fn open_gtf(path: &str) -> anyhow::Result<Box<dyn BufRead>> {
+    let open = || -> std::io::Result<Box<dyn BufRead>> {
+        let mut file = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+        if !file.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+            return Ok(Box::new(file));
+        }
+        let gzip = flate2::bufread::MultiGzDecoder::new(file);
+        Ok(Box::new(BufReader::with_capacity(1 << 20, gzip)))
+    };
+    open().with_context(|| format!("Cannot open GTF {path}"))
 }
 
 /// Chromosome name shared by BAM, GTF and mask lookups: `chr` is dropped, `chrM`

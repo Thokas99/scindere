@@ -33,7 +33,7 @@ pub struct RunBdArgs {
 
     /// `_Bioproduct.bam` file, or a folder containing one
     pub sample: String,
-    /// Genome annotation GTF file (positional or `--gtf`)
+    /// Genome annotation GTF file, plain or gzip (positional or `--gtf`)
     #[arg(required_unless_present = "gtf")]
     pub gtffile: Option<String>,
     /// Genome annotation GTF file (same as the positional argument)
@@ -56,7 +56,7 @@ pub struct RunBdArgs {
     /// default
     #[arg(long)]
     pub sample_tag: Option<String>,
-    /// GTF file containing genomic intervals to mask (e.g. repeats)
+    /// GTF file, plain or gzip, containing genomic intervals to mask (e.g. repeats)
     #[arg(short = 'm', long)]
     pub mask: Option<String>,
     /// Molecule-filtering logic class name (default: Default)

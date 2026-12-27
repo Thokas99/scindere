@@ -23,9 +23,9 @@ pub struct Run10xArgs {
 
     /// Path to the cellranger sample folder
     pub samplefolder: String,
-    /// Genome annotation GTF file
+    /// Genome annotation GTF file, plain or gzip
     pub gtffile: String,
-    /// GTF file containing intervals to mask (e.g. repeats)
+    /// GTF file, plain or gzip, containing intervals to mask (e.g. repeats)
     #[arg(short = 'm', long)]
     pub mask: Option<String>,
     /// The logic to use for molecule filtering (default: Default)

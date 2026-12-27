@@ -35,7 +35,7 @@ It needs Rust 1.89 or newer. Read [installation](docs/getting-started/installati
 
 ## What you get
 
-An H5AD file for Scanpy and scVelo, with `spliced`, `unspliced` and `ambiguous` layers, and a JSON report of what was filtered. See [output](docs/user-guide/output.md).
+An H5AD file for Scanpy and scVelo, with `spliced`, `unspliced` and `ambiguous` layers, per-cell unspliced and ambiguous fractions, and a JSON report of what was filtered. See [output](docs/user-guide/output.md).
 
 Each finished batch is saved to a checkpoint. An interrupted run can resume, and a finished one can be exported again without the BAM.
 

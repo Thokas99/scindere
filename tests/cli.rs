@@ -509,34 +509,11 @@ fn runbd_accepts_bare_bam_paths_in_the_working_directory() {
 #[cfg(feature = "bam")]
 #[test]
 fn a_gtf_that_yields_no_genes_is_an_error() {
-    use std::io::Write;
-
     let dir = tempfile::tempdir().unwrap();
     write_inputs(dir.path(), "a.bam");
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    gz.write_all(GTF.as_bytes()).unwrap();
-    std::fs::write(dir.path().join("genes.gtf.gz"), gz.finish().unwrap()).unwrap();
     std::fs::write(dir.path().join("wrong.gtf"), "not a gtf\n").unwrap();
-    for gtf in ["genes.gtf.gz", "wrong.gtf"] {
-        let stderr = fails(
-            dir.path(),
-            &["run", "a.bam", gtf, "--ub-tag", "MA", "-e", gtf],
-        );
-        assert!(stderr.contains("gunzip"), "{gtf}: {stderr}");
-    }
-    let stderr = fails(
-        dir.path(),
-        &[
-            "run",
-            "a.bam",
-            "genes.gtf",
-            "--ub-tag",
-            "MA",
-            "-m",
-            "genes.gtf.gz",
-        ],
-    );
-    assert!(stderr.contains("gunzip"), "mask: {stderr}");
+    let stderr = fails(dir.path(), &["run", "a.bam", "wrong.gtf", "--ub-tag", "MA"]);
+    assert!(stderr.contains("no exon records"), "{stderr}");
 }
 
 #[cfg(feature = "bam")]
@@ -1437,4 +1414,52 @@ fn umi_extensions_read_their_field_from_the_sorted_bam() {
         assert_eq!(total, molecules, "-u {extension}");
         assert_eq!(temporary(dir.path()), Vec::<String>::new());
     }
+}
+
+#[cfg(feature = "bam")]
+#[test]
+fn gzip_gtf_and_mask_count_like_plain_ones() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    write_inputs(dir.path(), "r.bam");
+    let mask = "chr1\tm\texon\t900\t950\t.\t+\t.\tgene_id \"m\";\n";
+    std::fs::write(dir.path().join("mask.gtf"), mask).unwrap();
+    // Two members, as bgzip writes; the split falls inside a line.
+    let gzip = |name: &str, text: &str| {
+        let mut bytes = Vec::new();
+        for part in [&text[..10], &text[10..]] {
+            let mut member = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+            member.write_all(part.as_bytes()).unwrap();
+            bytes.extend(member.finish().unwrap());
+        }
+        std::fs::write(dir.path().join(name), bytes).unwrap();
+    };
+    gzip("genes.gtf.gz", GTF);
+    gzip("mask.gtf.gz", mask);
+    let count = |gtf: &str, mask: &str, out: &str| {
+        let mut args = vec!["run", "-c", "r.bam", gtf, "-m", mask, "--ub-tag", "MA"];
+        args.extend(["--min-molecules", "0", "--output", out]);
+        args.extend([
+            "--checkpoint-dir",
+            &out[..1],
+            "--sample-tag",
+            "CN",
+            "-e",
+            "s",
+        ]);
+        succeeds(dir.path(), &args);
+        content(&dir.path().join(out)).1 // cell IDs carry the output name
+    };
+    let plain = count("genes.gtf", "mask.gtf", "p.h5ad");
+    assert_eq!(count("genes.gtf.gz", "mask.gtf.gz", "z.h5ad"), plain);
+
+    let inspected = scindere(dir.path(), &["inspect", "r.bam", "genes.gtf.gz"]);
+    let report = String::from_utf8_lossy(&inspected.stdout);
+    assert!(report.contains("GTF contigs in BAM"), "{report}");
+
+    // A cut-off file is an error, not a shorter annotation.
+    let whole = std::fs::read(dir.path().join("genes.gtf.gz")).unwrap();
+    std::fs::write(dir.path().join("cut.gtf.gz"), &whole[..whole.len() - 12]).unwrap();
+    let error = fails(dir.path(), &["inspect", "r.bam", "cut.gtf.gz"]);
+    assert!(error.contains("cut.gtf.gz"), "{error}");
 }

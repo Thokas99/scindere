@@ -2,7 +2,7 @@
 title: Supported workflows
 ---
 
-All commands read position-sorted BAM files and an uncompressed GTF of the same genome. All of them except [`run -c`](#smart-seq2) first write a [barcode-sorted copy next to the BAM](quick-start.md#2-count).
+All commands read position-sorted BAM files and a GTF, plain or gzip-compressed, of the same genome. All of them except [`run -c`](#smart-seq2) first write a [barcode-sorted copy next to the BAM](quick-start.md#2-count).
 
 | Workflow | Command | Inputs |
 |---|---|---|

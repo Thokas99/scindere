@@ -1,5 +1,13 @@
 # Changelog
 
+## Scindere 0.4.2 - gzip GTF, per-cell fractions
+
+Released 2026-12-27. Counts, cell IDs and the checkpoint format are unchanged.
+
+- Every GTF input, including `--mask`, may be gzip or bgzip compressed.
+- H5AD `obs` gains `unspliced_fraction` and `ambiguous_fraction`: each cell's share of spliced + unspliced + ambiguous.
+- As with any new version, a 0.4.1 checkpoint cannot be resumed; `write-output` still exports completed ones.
+
 ## Scindere 0.4.1 - faster sort, no temporary files left
 
 Released 2026-12-27. Counts, cell IDs and the checkpoint format are unchanged.

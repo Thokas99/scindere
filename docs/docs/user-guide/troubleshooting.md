@@ -28,7 +28,7 @@ scindere run10x sample/ genes.gtf \
 
 ## Reading GTF fails, or no exon records
 
-The GTF is compressed or is not a GTF. `gunzip` it, or pass the annotation used for alignment.
+The file is damaged or is not a GTF. Plain and gzip files both work; a zip archive does not. Check a `.gz` with `gzip -t`, or pass the annotation used for alignment.
 
 ## Output already exists
 

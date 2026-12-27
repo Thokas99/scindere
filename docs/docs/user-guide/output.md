@@ -41,6 +41,7 @@ Cells are rows and genes are columns. Matrices are sparse CSR.
 | `layers` | `spliced`, `unspliced`, `ambiguous` as `uint32`; `spanning` with `SmartSeq2` |
 | `obs` index | Cell ID |
 | `obs["SampleID"]` | Sample name, only with `--sample-tag` |
+| `obs["unspliced_fraction"]`, `obs["ambiguous_fraction"]` | Share of the cell's spliced + unspliced + ambiguous counts, `float32`; 0 when that sum is 0. `spanning` is not counted |
 | `var` index | Gene ID (`Accession`) |
 | `var` columns | `Gene`, `Chromosome`, `Strand`, `Start`, `End` |
 | `uns["scindere"]` | [Provenance](diagnostics.md#output-provenance) |

@@ -12,7 +12,7 @@ pub struct InspectArgs {
 
     /// BAM file to inspect
     pub bamfile: String,
-    /// Uncompressed GTF: also check contig names and read strand against genes
+    /// GTF, plain or gzip: also check contig names and read strand against genes
     pub gtffile: Option<String>,
     /// Roughly how many reads to sample from across the file; a small file is read whole
     #[arg(long, default_value_t = 200_000)]
@@ -561,18 +561,16 @@ mod bam {
         Ok((header, contigs))
     }
 
-    /// Exon intervals of a GTF, or `None` when it is compressed.
-    fn read_exons(path: &str) -> anyhow::Result<Option<Exons>> {
-        let open = || File::open(path).with_context(|| format!("Opening GTF {path}"));
-        let mut magic = Vec::new();
-        open()?.take(2).read_to_end(&mut magic)?;
-        if magic == [0x1f, 0x8b] {
-            return Ok(None);
-        }
-        let mut reader = std::io::BufReader::with_capacity(1 << 20, open()?);
+    /// Exon intervals of a GTF, plain or gzip.
+    fn read_exons(path: &str) -> anyhow::Result<Exons> {
+        let mut reader = crate::counter::open_gtf(path)?;
         let mut exons = Exons::new();
         let mut line = String::new();
-        while reader.read_line(&mut line)? != 0 {
+        while reader
+            .read_line(&mut line)
+            .with_context(|| format!("Reading GTF {path}"))?
+            != 0
+        {
             let fields: Vec<&str> = line.splitn(8, '\t').collect();
             if fields.len() > 6 && fields[2] == "exon" && !line.starts_with('#') {
                 if let (Ok(start), Ok(end)) = (fields[3].parse(), fields[4].parse()) {
@@ -585,7 +583,7 @@ mod bam {
         }
         merge(&mut exons);
         anyhow::ensure!(!exons.is_empty(), "no exon lines in GTF {path}");
-        Ok(Some(exons))
+        Ok(exons)
     }
 
     fn percent(part: u64, whole: u64) -> String {
@@ -673,7 +671,7 @@ mod bam {
             .len();
         let (header, contigs) = open_header(path)?;
         let exons = gtf.map(read_exons).transpose()?;
-        let exons_ref = exons.as_ref().and_then(Option::as_ref);
+        let exons_ref = exons.as_ref();
         let Sample {
             stats: s,
             places,
@@ -968,12 +966,7 @@ mod bam {
                     }
                 }
             }
-            (Some(_), None) => warnings.push(
-                "The GTF is compressed and a run would stop. Unpack it (gunzip -k <file>) and \
-                 inspect again: the strand is not checked yet."
-                    .to_string(),
-            ),
-            (None, _) => line!(
+            _ => line!(
                 "\nGENES\n  Not checked. For contig names and 3'/5' strand, add your GTF:\n  \
                  scindere inspect <bam> <genes.gtf>"
             ),
@@ -1082,7 +1075,7 @@ mod bam {
         } else {
             stem
         };
-        let gtf_name = quoted(gtf.unwrap_or("genes.gtf").trim_end_matches(".gz"));
+        let gtf_name = quoted(gtf.unwrap_or("genes.gtf"));
         // An unsorted file has to be sorted first, so the command names the copy.
         let input = if sorted { path } else { "sorted.bam" };
         // A Cell Ranger output folder has a shorter command with its cell list.

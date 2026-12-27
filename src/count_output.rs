@@ -79,14 +79,24 @@ fn metadata(
     cells: usize,
     has_samples: bool,
     diagnostics: &DiagnosticsReport,
-) -> Result<(H5Dataset, Option<H5Dataset>)> {
+) -> Result<(H5Dataset, Option<H5Dataset>, Vec<H5Dataset>)> {
     let genes = &checkpoint.manifest.metadata.genes;
     let obs = file.create_group("obs")?;
-    dataframe(
-        &obs,
-        "_index",
-        if has_samples { &["SampleID"] } else { &[] },
-    )?;
+    let mut columns = if has_samples {
+        vec!["SampleID"]
+    } else {
+        vec![]
+    };
+    columns.extend(FRACTIONS.map(|(column, _)| column));
+    dataframe(&obs, "_index", &columns)?;
+    let fractions = FRACTIONS
+        .iter()
+        .map(|(column, _)| {
+            let dataset = vector::<f32>(&obs, column, cells)?;
+            encoding(&dataset, "array", "0.2.0")?;
+            Ok(dataset)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let ids = string_dataset(&obs, "_index", cells)?;
     let samples = has_samples
         .then(|| string_dataset(&obs, "SampleID", cells))
@@ -126,7 +136,7 @@ fn metadata(
             h5ad_provenance(&group, diagnostics)?;
         }
     }
-    Ok((ids, samples))
+    Ok((ids, samples, fractions))
 }
 
 fn h5ad_provenance(uns: &H5Group, diagnostics: &DiagnosticsReport) -> Result<()> {
@@ -151,6 +161,41 @@ fn h5ad_provenance(uns: &H5Group, diagnostics: &DiagnosticsReport) -> Result<()>
         let dataset = vector::<u32>(&group, name, 1)?;
         dataset.write_raw(&[u32::try_from(number)?])?;
         encoding(&dataset, "array", "0.2.0")?;
+    }
+    Ok(())
+}
+
+/// `obs` columns: each one's share of a cell's spliced, unspliced and ambiguous counts.
+const FRACTIONS: [(&str, &str); 2] = [
+    ("unspliced_fraction", "unspliced"),
+    ("ambiguous_fraction", "ambiguous"),
+];
+
+fn write_fractions(
+    batch: &SparseBatch,
+    layers: &[String],
+    datasets: &[H5Dataset],
+    cell_offset: usize,
+) -> Result<()> {
+    let total = |cell: usize, wanted: &[&str]| -> u64 {
+        layers
+            .iter()
+            .zip(&batch.layers)
+            .filter(|(name, _)| wanted.contains(&name.as_str()))
+            .flat_map(|(_, layer)| &layer[cell])
+            .map(|&(_, count)| u64::from(count))
+            .sum()
+    };
+    for ((_, layer), dataset) in FRACTIONS.iter().zip(datasets) {
+        let values: Vec<f32> = (0..batch.keys.len())
+            .map(|cell| {
+                let all = total(cell, &["spliced", "unspliced", "ambiguous"]);
+                (total(cell, &[layer]) as f64 / all.max(1) as f64) as f32
+            })
+            .collect();
+        if !values.is_empty() {
+            dataset.write_slice(&[cell_offset as u64], &[values.len() as u64], &values)?;
+        }
     }
     Ok(())
 }
@@ -454,7 +499,8 @@ pub(crate) fn write_h5ad_with_report_with_budget(
         fs::File::create_new(partial)?;
         let file = H5File::create(partial)?;
         encoding(&file.root_group(), "anndata", "0.1.0")?;
-        let (ids, samples) = metadata(&file, checkpoint, cells, has_samples, diagnostics)?;
+        let (ids, samples, fractions) =
+            metadata(&file, checkpoint, cells, has_samples, diagnostics)?;
         let mut x =
             CsrTarget::create::<f32>(&file.create_group("X")?, cells, meta.genes.len(), x_nnz)?;
         let group = file.create_group("layers")?;
@@ -480,6 +526,7 @@ pub(crate) fn write_h5ad_with_report_with_budget(
                 "cell_metadata",
             )?;
             write_cell_metadata(checkpoint, &batch, &ids, samples.as_ref(), cell_offset)?;
+            write_fractions(&batch, &meta.layers, &fractions, cell_offset)?;
             let available = limit.saturating_sub(batch_bytes);
             let mut start = 0;
             while start < batch.keys.len() {
@@ -594,6 +641,35 @@ mod tests {
             ids.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
             ["test:a", "test_S:b"]
         );
+    }
+
+    #[test]
+    fn obs_fractions_leave_spanning_out_and_are_zero_for_empty_cells() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut metadata = Metadata::test_metadata();
+        metadata.layers.push("spanning".into());
+        let mut checkpoint = Checkpoint::create(&dir.path().join("counts"), metadata).unwrap();
+        // Two batches, so the second is written at an offset.
+        for (key, s, u, a, x) in [("|a", 5, 3, 2, 7), ("|b", 0, 0, 0, 4)] {
+            let layers = [
+                ("spliced".into(), array![[s], [0]]),
+                ("unspliced".into(), array![[0], [u]]),
+                ("ambiguous".into(), array![[a], [0]]),
+                ("spanning".into(), array![[x], [0]]),
+            ]
+            .into();
+            checkpoint
+                .commit_batch(0, 0, &layers, &[key.into()])
+                .unwrap();
+        }
+        checkpoint.finish_source(0).unwrap();
+        let out = dir.path().join("fractions.h5ad");
+        write_h5ad(&checkpoint, &out).unwrap();
+        let file = hdf5::File::open(&out).unwrap();
+        for (name, expected) in [("unspliced", [0.3, 0.]), ("ambiguous", [0.2, 0.])] {
+            let ds = file.dataset(&format!("obs/{name}_fraction")).unwrap();
+            assert_eq!(ds.read_raw::<f32>().unwrap(), expected, "{name}");
+        }
     }
 
     #[test]

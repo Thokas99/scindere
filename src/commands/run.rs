@@ -96,7 +96,7 @@ pub struct RunArgs {
     /// Position-sorted BAM; with `-c`, one BAM per cell
     #[arg(required = true)]
     pub bamfile: Vec<String>,
-    /// Genome annotation GTF file
+    /// Genome annotation GTF file, plain or gzip
     pub gtffile: String,
     /// Valid barcodes file (plain text or .gz), one barcode per line
     #[arg(short = 'b', long)]
@@ -107,7 +107,7 @@ pub struct RunArgs {
     /// Sample name used as the output filename stem
     #[arg(short = 'e', long)]
     pub sampleid: Option<String>,
-    /// GTF file containing genomic intervals to mask (e.g. repeats)
+    /// GTF file, plain or gzip, containing genomic intervals to mask (e.g. repeats)
     #[arg(short = 'm', long)]
     pub mask: Option<String>,
     /// Treat each input BAM as a single cell (SmartSeq2-style)
