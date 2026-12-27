@@ -735,8 +735,31 @@ fn experimental_gene_umi_splits_only_molecules_of_different_genes() {
     );
     replace_bam(&sam);
     assert_eq!(run("out", &[flag]), split);
-    std::fs::remove_file(dir.path().join("out.h5ad")).unwrap();
     // The same result at another batch size, thread count and budget, and on resume.
+    std::fs::remove_file(dir.path().join("out.h5ad")).unwrap();
+    std::fs::remove_dir_all(dir.path().join("out.counts")).unwrap();
+    let report = dir.path().join("out.diagnostics.json");
+    block_export(&report);
+    let base = [
+        "runbd",
+        "sample_Bioproduct.bam",
+        "genes.gtf",
+        "--sample-tag",
+        "ST",
+        "--output",
+        "out.h5ad",
+    ];
+    fails(
+        dir.path(),
+        &[&base[..], &["--min-molecules", "0", flag]].concat(),
+    );
+    unblock_export(&report);
+    // Without the flag the collision is lost, and the checkpoints do not mix.
+    let stderr = fails(
+        dir.path(),
+        &[&base[..], &["--resume-from", "out.counts"]].concat(),
+    );
+    assert!(stderr.contains("settings"), "{stderr}");
     let resumed = [
         flag,
         "--resume-from",
@@ -755,26 +778,7 @@ fn experimental_gene_umi_splits_only_molecules_of_different_genes() {
         .unwrap();
     let settings = settings.read_raw::<hdf5::types::VarLenUnicode>().unwrap();
     assert!(settings[0].contains("\"experimental_gene_umi\":true"));
-    // Without the flag the collision is lost, and the checkpoints do not mix.
     std::fs::remove_file(dir.path().join("out.h5ad")).unwrap();
-    let stderr = fails(
-        dir.path(),
-        &[
-            "runbd",
-            "sample_Bioproduct.bam",
-            "genes.gtf",
-            "--sample-tag",
-            "ST",
-            "--output",
-            "out.h5ad",
-            "--resume-from",
-            "out.counts",
-        ],
-    );
-    assert!(
-        stderr.contains("settings") || stderr.contains("match"),
-        "{stderr}"
-    );
     std::fs::remove_dir_all(dir.path().join("out.counts")).unwrap();
     assert_eq!(run("out", &[]), [row(2, "G1")]);
     // Every logic with UMIs takes the flag and splits the collision the same way.
@@ -820,6 +824,41 @@ fn experimental_gene_umi_is_offered_by_runbd_only() {
     }
 }
 
+/// A folder where the report goes makes the export fail, leaving an unfinished run.
+#[cfg(feature = "bam")]
+fn block_export(report: &std::path::Path) {
+    let _ = std::fs::remove_file(report);
+    std::fs::create_dir(report).unwrap();
+}
+
+#[cfg(feature = "bam")]
+fn unblock_export(report: &std::path::Path) {
+    std::fs::remove_dir(report).unwrap();
+    let h5ad = report
+        .to_str()
+        .unwrap()
+        .replace(".diagnostics.json", ".h5ad");
+    let _ = std::fs::remove_file(h5ad);
+}
+
+/// Names of the sort and barcode files under `folder`, at any depth.
+#[cfg(feature = "bam")]
+fn temporary(folder: &std::path::Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("cellsorted_")
+            || name.ends_with(".barcodes.tsv")
+            || name.contains(".partial-")
+        {
+            found.push(name);
+        } else if entry.path().is_dir() {
+            found.extend(temporary(&entry.path()));
+        }
+    }
+    found
+}
+
 #[cfg(feature = "bam")]
 #[test]
 fn run10x_and_runbd_resume_from_their_checkpoint() {
@@ -849,8 +888,22 @@ fn run10x_and_runbd_resume_from_their_checkpoint() {
             args.extend(["--cb-tag", "CB", "--ub-tag", "MA"].map(String::from));
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        succeeds(dir.path(), &args);
-        std::fs::remove_file(dir.path().join(format!("{command}.h5ad"))).unwrap();
+        let report = dir.path().join(format!("{command}.diagnostics.json"));
+        block_export(&report);
+        fails(dir.path(), &args);
+        assert!(!temporary(dir.path()).is_empty(), "{command}: copy kept");
+        unblock_export(&report);
+        // without --resume-from the checkpoint and its copy are left alone
+        fails(dir.path(), &args);
+        let h5ad = dir.path().join(format!("{command}.h5ad"));
+        assert!(!h5ad.exists());
+        // an earlier export that was killed
+        std::fs::write(
+            dir.path()
+                .join(format!("{command}.h5ad.partial-0123456789abcdef")),
+            "",
+        )
+        .unwrap();
         let checkpoint = format!("{command}.counts");
         let telemetry = format!("{command}.jsonl");
         let mut resume = args.clone();
@@ -863,6 +916,7 @@ fn run10x_and_runbd_resume_from_their_checkpoint() {
         succeeds(dir.path(), &resume);
         assert!(dir.path().join(format!("{command}.h5ad")).exists());
         assert!(dir.path().join(&telemetry).exists(), "{command}");
+        assert_eq!(temporary(dir.path()), Vec::<String>::new(), "{command}");
     }
 }
 
@@ -1034,6 +1088,9 @@ fn a_foreign_sorted_bam_does_not_suggest_write_output() {
     std::fs::write(dir.path().join("cellsorted_a.bam"), "junk").unwrap();
     let stderr = fails(dir.path(), &["run", "a.bam", "genes.gtf", "--ub-tag", "MA"]);
     assert!(stderr.contains("Move it aside and rerun"), "{stderr}");
+    let left = std::fs::read(dir.path().join("cellsorted_a.bam")).unwrap();
+    assert_eq!(left, b"junk");
+    assert!(!dir.path().join("cellsorted_a.bam.sort.lock").exists());
 }
 
 #[cfg(not(feature = "bam"))]
@@ -1220,6 +1277,26 @@ fn output_does_not_depend_on_memory_batch_size_or_threads() {
         assert!(run(name, extra) == reference, "{name} differs");
     }
     std::fs::remove_file(path.join("small/s.h5ad")).unwrap();
+    std::fs::remove_dir_all(path.join("small/s.counts")).unwrap();
+    let report = path.join("small/s.diagnostics.json");
+    block_export(&report);
+    fails(
+        path,
+        &[
+            "run",
+            "w.bam",
+            "genes.gtf",
+            "--sample-tag",
+            "ST",
+            "--min-molecules",
+            "0",
+            "--output",
+            "small/s.h5ad",
+            "--count-memory-mb",
+            "12",
+        ],
+    );
+    unblock_export(&report);
     let resumed = run(
         "small",
         &[
@@ -1281,10 +1358,12 @@ fn a_large_barcode_closes_the_batch_instead_of_stopping_the_run() {
         "{stderr}"
     );
     // the barcodes before it are committed, and a larger budget finishes the job
+    assert!(path.join("cellsorted_w.bam").exists());
     let mut owned = args("tiny/s.h5ad", "0");
     owned.extend(["--resume-from".into(), "tiny/s.counts".into()]);
     succeeds(path, &owned.iter().map(String::as_str).collect::<Vec<_>>());
     assert!(content(&path.join("tiny/s.h5ad")) == content(&path.join("big/s.h5ad")));
+    assert_eq!(temporary(path), Vec::<String>::new());
 }
 
 #[cfg(feature = "bam")]
@@ -1315,4 +1394,47 @@ fn a_whitelist_that_matches_no_barcode_is_an_error() {
         path,
         &[&args[..], &["--sample-tag", "ST", "--output", "s.h5ad"]].concat(),
     );
+}
+
+/// Two reads of one cell and UMI that only the sequence or the `GX` tag tells
+/// apart: each extension must still see them in the sorted copy.
+#[cfg(feature = "bam")]
+#[test]
+fn umi_extensions_read_their_field_from_the_sorted_bam() {
+    let dir = tempfile::tempdir().unwrap();
+    write_bam(
+        &dir.path().join("in.bam"),
+        concat!(
+            "a\t0\tchr1\t120\t255\t20M\t*\t0\t0\tAAAAAAAAAAAAAAAAAAAA\t*\tCB:Z:c\tUB:Z:AAAA\tGX:Z:x\tNH:i:1\n",
+            "b\t0\tchr1\t150\t255\t20M\t*\t0\t0\tCCCCCCCCCCCCCCCCCCCC\t*\tCB:Z:c\tUB:Z:AAAA\tGX:Z:y\tNH:i:1\n",
+        ),
+    );
+    std::fs::write(dir.path().join("genes.gtf"), GTF).unwrap();
+    for (extension, molecules) in [("no", 1), ("Gene", 2), ("4bp", 2)] {
+        let out = dir.path().join(extension);
+        succeeds(
+            dir.path(),
+            &[
+                "run",
+                "in.bam",
+                "genes.gtf",
+                "--cb-tag",
+                "CB",
+                "--ub-tag",
+                "UB",
+                "--min-molecules",
+                "0",
+                "-u",
+                extension,
+                "--output",
+                out.join("s.h5ad").to_str().unwrap(),
+            ],
+        );
+        let total: u32 = spliced_by_gene(&out.join("s.h5ad"))
+            .iter()
+            .map(|(_, _, count)| count)
+            .sum();
+        assert_eq!(total, molecules, "-u {extension}");
+        assert_eq!(temporary(dir.path()), Vec::<String>::new());
+    }
 }

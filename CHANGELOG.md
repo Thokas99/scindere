@@ -1,5 +1,18 @@
 # Changelog
 
+## Scindere 0.4.1 - faster sort, no temporary files left
+
+Released 2026-12-27. Counts, cell IDs and the checkpoint format are unchanged.
+
+- Faster, smaller barcode sort: `cellsorted_` holds only what counting reads. On a full 10x PBMC 1k v3 BAM (4 vCPU), sort 280-288 to 136-139 s, run 551-555 to 380-389 s, peak disk 13.4 to 1.5 GiB.
+- A successful run deletes its sorted BAM, sort files and, for `runbd`, the extracted barcode list. The checkpoint, H5AD and diagnostics stay.
+- A run without `--resume-from` always sorts again. A run that stops during counting or export keeps the copy for `--resume-from`.
+- A `cellsorted_` file that Scindere did not write is never touched. A second run on a BAM in use stops.
+- Breaking: `cellsorted_` is not a full copy of the input, and is gone after the run.
+- Breaking: a finished checkpoint can no longer be resumed (except with `run -c`); use `write-output`.
+- Breaking: checkpoints from 0.4.0 cannot be resumed; finish them with 0.4.0.
+- Library: `bam_sort::prepare_sorted_bam` sorts again instead of reusing its output.
+
 ## Scindere 0.4.0 - strand detection and corrected counts
 
 Released 2026-12-26.

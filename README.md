@@ -61,8 +61,8 @@ scindere run sample.bam genes.gtf --cb-tag CB --ub-tag UB \
 Before you start:
 
 - The GTF must be uncompressed.
-- Scindere writes a barcode-sorted copy of the BAM next to the input. That folder
-  must be writable and have room for the copy and temporary sort files. Only
+- Scindere writes a temporary barcode-sorted copy of the BAM next to the input, deleted when the run succeeds. That folder
+  must be writable and have room for that copy and temporary sort files. Only
   `run -c` (Smart-seq2) skips the copy.
 
 ## Output

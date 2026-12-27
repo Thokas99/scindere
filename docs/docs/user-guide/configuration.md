@@ -121,6 +121,6 @@ Telemetry records `resource_budget` events with the source, reserve and capacity
 | `.loom` output | H5AD only |
 | `-v`, `-vv`, `-vvv` | `-v` only |
 
-- A `cellsorted_` BAM made by velocyto or samtools is not reused. Move it aside.
+- A `cellsorted_` BAM made by velocyto or samtools is not used. Move it aside.
 - `run10x` does not add Cell Ranger's t-SNE coordinates or clusters to the output.
 - `-s` and `-d` are not supported.

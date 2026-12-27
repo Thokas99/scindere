@@ -757,18 +757,11 @@ fn cli_checkpoint_resume_and_output_only_without_inputs() {
             .iter()
             .all(|row| row[..] == [(0, 150)]));
     }
-    let n_batches = original.manifest.batches.len();
+    // A finished run has deleted its sorted copy: resume says to export instead.
     let mut resume = args;
     resume.extend(["--resume-from", root.to_str().unwrap()]);
-    crate::commands::run::run(Cli::parse_from(resume).args).unwrap();
-    assert_eq!(
-        crate::count_checkpoint::Checkpoint::open(&root)
-            .unwrap()
-            .manifest
-            .batches
-            .len(),
-        n_batches
-    );
+    let error = crate::commands::run::run(Cli::parse_from(resume).args).unwrap_err();
+    assert!(error.to_string().contains("write-output"), "{error:#}");
     std::fs::rename(&bam, format!("{bam}.offline")).unwrap();
     std::fs::rename(&gtf, format!("{gtf}.offline")).unwrap();
     std::fs::remove_file(&whitelist).unwrap();
@@ -813,8 +806,8 @@ fn all_classifiers_report_accepted_ambiguous_and_workflow_specific_rejections() 
         ("Discordant10X", None),
         ("SmartSeq2", None),
     ];
-    let run = |output: &Path, mode: &str, threads: &str, resume: Option<&Path>| {
-        let mut argv = vec![
+    let run = |output: &Path, mode: &str, threads: &str| {
+        let argv = vec![
             "cmd",
             &bam,
             &gtf,
@@ -841,16 +834,13 @@ fn all_classifiers_report_accepted_ambiguous_and_workflow_specific_rejections() 
             "--count-threads",
             threads,
         ];
-        if let Some(checkpoint) = resume {
-            argv.extend(["--resume-from", checkpoint.to_str().unwrap()]);
-        }
         crate::commands::run::run(Cli::parse_from(argv).args).unwrap();
     };
     for (mode, rejection_reason) in modes {
         let serial_output = dir.path().join(format!("{mode}-serial"));
         let parallel_output = dir.path().join(format!("{mode}-parallel"));
-        run(&serial_output, mode, "1", None);
-        run(&parallel_output, mode, "2", None);
+        run(&serial_output, mode, "1");
+        run(&parallel_output, mode, "2");
         let report: serde_json::Value = serde_json::from_slice(
             &std::fs::read(serial_output.join("sample.diagnostics.json")).unwrap(),
         )
@@ -861,15 +851,6 @@ fn all_classifiers_report_accepted_ambiguous_and_workflow_specific_rejections() 
         .unwrap();
         assert_eq!(report["status"], "complete", "{mode}");
         assert_eq!(parallel_report, report, "thread-count report drift: {mode}");
-        if mode == "Default" {
-            let checkpoint = parallel_output.join("sample.counts");
-            run(&parallel_output, mode, "1", Some(&checkpoint));
-            let resumed_report: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(parallel_output.join("sample.diagnostics.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(resumed_report, parallel_report, "parallel resume drift");
-        }
         assert_eq!(report["classification_mode"], mode, "{mode}");
         assert_eq!(report["totals"]["input_records"], 15, "{mode}");
         assert_eq!(

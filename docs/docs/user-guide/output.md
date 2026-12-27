@@ -9,9 +9,27 @@ title: Output and checkpoints
 | `<out>/<sample>.h5ad` | AnnData output, for Scanpy and scVelo |
 | `<out>/<sample>.diagnostics.json` | [Accounting report](diagnostics.md) |
 | `<out>/<sample>.counts/` | Checkpoint |
-| `<bam-dir>/cellsorted_<name>.bam` | Barcode-sorted copy of the input, with `.sort.json` and `.sort.lock` files |
+| `<bam-dir>/cellsorted_<name>.bam` | [Temporary sorted copy](#the-sorted-copy), with `.sort.json` and `.sort.lock` files, deleted when the run succeeds |
 
 The default `<out>` is `velocyto/` beside the BAM. `run -c` writes no sorted copy.
+
+## The sorted copy
+
+`cellsorted_<name>.bam` is not a full copy of your BAM and cannot replace it. It keeps every record, with its flags, reference, position and CIGAR, and only what the run counts from:
+
+- the cell, UMI and `NH` tags
+- the sample and putative-cell tags, when used
+- the `GX` tag with `-u Gene`, and the sequence with `-u Nbp`
+
+Read names, qualities and other tags are left out. A record with a `CG` tag is kept whole.
+
+The copy is temporary:
+
+- A successful run deletes it with its `.sort.json`, `.sort.lock` and sort files. `runbd` also deletes the barcode list it extracted from the MEX archive. The checkpoint, H5AD and diagnostics stay.
+- A failed or killed run leaves it for `--resume-from`. A run without `--resume-from` deletes it and sorts again, also when it writes elsewhere, so resume first if you want that checkpoint.
+- Only one run at a time can use a BAM's sorted copy. A second one stops.
+- A `cellsorted_` file that Scindere did not write is left alone, and the run stops.
+- [`write-output`](../getting-started/quick-start.md#resume-or-export) does not delete a leftover copy. Remove the `cellsorted_` files yourself, or let the next run replace them.
 
 ## H5AD
 
@@ -46,7 +64,7 @@ A checkpoint is a directory with metadata, a manifest, compressed sparse count s
 - the same Scindere version
 - the same BAM, GTF, whitelist and mask, compared by path, size and modification time
 - the same tags, logic, UMI, filtering, and identifier settings
-- the sorted BAM from the first run, unchanged
+- the sorted BAM left by the unfinished run, unchanged. A finished run has deleted it: use `write-output`
 
 You may change the worker count, batch size and memory limit. Resume validates every committed shard before it continues. A lock stops two processes from counting into one checkpoint.
 

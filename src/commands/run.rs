@@ -290,7 +290,7 @@ pub fn id_generator(size: usize) -> String {
 /// 4. **Peek BAM** — inspect the first 1000 records to discover cell-barcode
 ///    and UMI tag names.
 /// 5. **Launch samtools sort** (async) — sort each BAM by the cell-barcode tag
-///    (`cellsorted_<bam>`) while annotation loading proceeds in parallel.
+///    (`cellsorted_<bam>`), deleted once the output is written.
 /// 6. **Load GTF annotations** — parse transcript models and, optionally, a
 ///    repeat-mask GTF.
 /// 7. **Mark up introns** — first-pass scan of all BAMs to validate intron
@@ -524,8 +524,24 @@ pub(crate) fn run_inner_with_options(
             .collect()
     };
 
-    // Sort sequentially before annotation allocation; persistent Rust spills survive errors.
+    let root = counting
+        .resume_from
+        .clone()
+        .or_else(|| counting.checkpoint_dir.clone())
+        .unwrap_or_else(|| Path::new(&outputfolder).join(format!("{sampleid}.counts")));
+    let resume = counting.resume_from.is_some();
+    // Before the sort, which would replace the copy that checkpoint needs.
+    anyhow::ensure!(
+        resume || !root.exists(),
+        "checkpoint {} exists; choose a new path or use --resume-from",
+        root.display()
+    );
+
+    // Sorted copies are locked until this returns and deleted unless kept.
+    let mut sorted_copies = Vec::new();
+    // Sort sequentially before annotation allocation.
     if tagname != "NOTAG" {
+        let kept = exincounter.sorted_fields();
         let sort_baseline = crate::telemetry::process_memory_kib()
             .0
             .unwrap_or_default()
@@ -547,10 +563,12 @@ pub(crate) fn run_inner_with_options(
             )
         });
         for (source, (input, output)) in bamfile.iter().zip(&bamfile_cellsorted).enumerate() {
-            crate::bam_sort::prepare_sorted_bam_with_progress(
+            let mut copy = crate::bam_sort::prepare_sorted_bam_with_progress(
                 Path::new(input),
                 Path::new(output),
                 &tagname,
+                Some(&kept),
+                resume,
                 mb_to_use,
                 threads_to_use,
                 |progress| {
@@ -578,6 +596,9 @@ pub(crate) fn run_inner_with_options(
                     });
                 },
             )?;
+            // A failed resume leaves the copy for the next one.
+            copy.keep = resume;
+            sorted_copies.push(copy);
         }
     }
     telemetry_phase(telemetry, "bam_sort", &mut phase_started)?;
@@ -652,11 +673,6 @@ pub(crate) fn run_inner_with_options(
         settings.push_str(r#","experimental-gene-umi"]"#);
     }
     let metadata = Metadata::from_counter(&exincounter, identities, settings)?;
-    let root = counting
-        .resume_from
-        .clone()
-        .or_else(|| counting.checkpoint_dir.clone())
-        .unwrap_or_else(|| Path::new(&outputfolder).join(format!("{sampleid}.counts")));
     let mut checkpoint = if counting.resume_from.is_some() {
         Checkpoint::resume_with_budget(&root, &metadata, || {
             resource_budget
@@ -667,6 +683,8 @@ pub(crate) fn run_inner_with_options(
         Checkpoint::create(&root, metadata)?
     };
     log::info!("Persistent counting checkpoint: {}", root.display());
+    // From here a stopped run resumes, and needs the copy to do so.
+    sorted_copies.iter_mut().for_each(|copy| copy.keep = true);
     let mut checkpoint_commits = checkpoint.manifest.batches.len() as u64;
     let count_baseline = crate::telemetry::process_memory_kib()
         .0
@@ -796,6 +814,14 @@ pub(crate) fn run_inner_with_options(
         || resource_budget.current_safe_capacity_bytes(),
     )?;
     telemetry_phase(telemetry, "output", &mut phase_started)?;
+    // The output is written: no temporary file is left behind.
+    sorted_copies.iter_mut().for_each(|copy| copy.keep = false);
+    for output in ["h5ad", "diagnostics.json"] {
+        let prefix = format!("{sampleid}.{output}.partial-");
+        if let Err(error) = crate::bam_sort::remove_partials(Path::new(&outputfolder), &prefix) {
+            log::warn!("Could not remove partial outputs: {error}");
+        }
+    }
 
     let _ = additional_ca; // float col attrs not yet written
 

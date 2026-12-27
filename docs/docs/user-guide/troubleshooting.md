@@ -36,9 +36,11 @@ The GTF is compressed or is not a GTF. `gunzip` it, or pass the annotation used 
 
 ## Unverified sorted BAM
 
-A `cellsorted_` BAM without Scindere's sort record is in the way, for example one from velocyto or samtools. Move it aside and rerun.
+A `cellsorted_` BAM that Scindere did not write, or that changed since, is in the way, for example one from velocyto or samtools. Move it aside and rerun.
 
-`sorted BAM provenance differs` means the input BAM or the cell tag changed since the sort. Move the `cellsorted_` files aside.
+`the sorted BAM of this checkpoint ... is missing or does not match the input` appears on `--resume-from` when the run had finished, another run has sorted the BAM since, or the input changed. Export a finished checkpoint with [`write-output`](../getting-started/quick-start.md#resume-or-export). Otherwise start again without `--resume-from` and with a new or deleted checkpoint folder.
+
+`another Scindere run is using` means a run on the same BAM is still going. Wait for it.
 
 ## Resume refuses the checkpoint
 

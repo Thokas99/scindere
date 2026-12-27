@@ -19,7 +19,7 @@ use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::num::NonZero;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -152,50 +152,76 @@ fn invalid_record() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed BAM record")
 }
 
-/// Sort key straight from the record bytes. Keys on the raw tag bytes (no UTF-8
-/// assumption); an `A` tag is a one-byte key, and an integer tag (BD Rhapsody's
-/// `CB` cell-label index) uses its decimal form so equal labels group together.
-fn raw_key(record: &[u8], tag: [u8; 2]) -> std::io::Result<SortKey> {
+/// Offset of the first aux field in a record.
+fn data_start(record: &[u8]) -> std::io::Result<usize> {
     let fixed = record.get(..32).ok_or_else(invalid_record)?;
     let name = usize::from(fixed[8]);
     let cigar = usize::from(u16::from_le_bytes([fixed[12], fixed[13]]));
     let sequence = u32::from_le_bytes([fixed[16], fixed[17], fixed[18], fixed[19]]) as usize;
-    let data_start = 32 + name + 4 * cigar + sequence.div_ceil(2) + sequence;
-    let mut data = record.get(data_start..).ok_or_else(invalid_record)?;
+    Ok(32 + name + 4 * cigar + sequence.div_ceil(2) + sequence)
+}
+
+/// One aux field: its tag, type, value bytes, the whole field and what follows.
+struct Field<'a> {
+    tag: [u8; 2],
+    kind: u8,
+    value: &'a [u8],
+    bytes: &'a [u8],
+    rest: &'a [u8],
+}
+
+fn next_field(data: &[u8]) -> std::io::Result<Field<'_>> {
+    let [a, b, kind, rest @ ..] = data else {
+        return Err(invalid_record());
+    };
+    let size = match kind {
+        b'A' | b'c' | b'C' => 1,
+        b's' | b'S' => 2,
+        b'i' | b'I' | b'f' => 4,
+        b'Z' | b'H' => {
+            1 + rest
+                .iter()
+                .position(|&c| c == 0)
+                .ok_or_else(invalid_record)?
+        }
+        b'B' => {
+            let [subtype, a, b, c, d, ..] = rest else {
+                return Err(invalid_record());
+            };
+            let width = match subtype {
+                b'c' | b'C' => 1,
+                b's' | b'S' => 2,
+                b'i' | b'I' | b'f' => 4,
+                _ => return Err(invalid_record()),
+            };
+            5 + width * u32::from_le_bytes([*a, *b, *c, *d]) as usize
+        }
+        _ => return Err(invalid_record()),
+    };
+    Ok(Field {
+        tag: [*a, *b],
+        kind: *kind,
+        value: rest.get(..size).ok_or_else(invalid_record)?,
+        bytes: &data[..3 + size],
+        rest: &rest[size..],
+    })
+}
+
+/// Sort key straight from the record bytes. Keys on the raw tag bytes (no UTF-8
+/// assumption); an `A` tag is a one-byte key, and an integer tag (BD Rhapsody's
+/// `CB` cell-label index) uses its decimal form so equal labels group together.
+fn raw_key(record: &[u8], tag: [u8; 2]) -> std::io::Result<SortKey> {
+    let mut data = record
+        .get(data_start(record)?..)
+        .ok_or_else(invalid_record)?;
     while !data.is_empty() {
-        let [a, b, kind, rest @ ..] = data else {
-            return Err(invalid_record());
-        };
-        let size = match kind {
-            b'A' | b'c' | b'C' => 1,
-            b's' | b'S' => 2,
-            b'i' | b'I' | b'f' => 4,
-            b'Z' | b'H' => {
-                1 + rest
-                    .iter()
-                    .position(|&c| c == 0)
-                    .ok_or_else(invalid_record)?
-            }
-            b'B' => {
-                let [subtype, a, b, c, d, ..] = rest else {
-                    return Err(invalid_record());
-                };
-                let width = match subtype {
-                    b'c' | b'C' => 1,
-                    b's' | b'S' => 2,
-                    b'i' | b'I' | b'f' => 4,
-                    _ => return Err(invalid_record()),
-                };
-                5 + width * u32::from_le_bytes([*a, *b, *c, *d]) as usize
-            }
-            _ => return Err(invalid_record()),
-        };
-        let value = rest.get(..size).ok_or_else(invalid_record)?;
-        if [*a, *b] == tag {
+        let field = next_field(data)?;
+        if field.tag == tag {
+            let value = field.value;
             let decimal = |n: i64| SortKey::Present(n.to_string().into_bytes());
             let le = |v: &[u8]| v.iter().rev().fold(0i64, |n, &c| n << 8 | i64::from(c));
-            return Ok(match kind {
-                b'Z' | b'H' => SortKey::Present(value[..size - 1].to_vec()),
+            return Ok(match field.kind {
+                b'Z' | b'H' => SortKey::Present(value[..value.len() - 1].to_vec()),
                 b'A' => SortKey::Present(value.to_vec()),
                 b'C' | b'S' | b'I' => decimal(le(value)),
                 b'c' => decimal(i64::from(le(value) as i8)),
@@ -204,9 +230,43 @@ fn raw_key(record: &[u8], tag: [u8; 2]) -> std::io::Result<SortKey> {
                 _ => SortKey::Missing,
             });
         }
-        data = &rest[size..];
+        data = field.rest;
     }
     Ok(SortKey::Missing)
+}
+
+/// The record without its name, qualities and every field not in `keep`.
+/// `None` leaves it whole: a `CG` CIGAR is only readable next to the sequence
+/// length, and a malformed record must still fail where it used to.
+fn slim(record: &[u8], keep: &[String]) -> Option<Vec<u8>> {
+    let start = data_start(record).ok()?;
+    let mut data = record.get(start..)?;
+    let cigar_start = 32 + usize::from(record[8]);
+    let cigar_end = cigar_start + 4 * usize::from(u16::from_le_bytes([record[12], record[13]]));
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(&record[..32]);
+    out[8] = 2;
+    out.extend_from_slice(b"*\0");
+    out.extend_from_slice(&record[cigar_start..cigar_end]);
+    if keep.iter().any(|field| field == "SEQ") {
+        let bases = u32::from_le_bytes([record[16], record[17], record[18], record[19]]) as usize;
+        out.extend_from_slice(&record[cigar_end..cigar_end + bases.div_ceil(2)]);
+        out.resize(out.len() + bases, 0xFF); // no qualities
+    } else {
+        out[16..20].fill(0);
+    }
+    while !data.is_empty() {
+        let field = next_field(data).ok()?;
+        if field.tag == *b"CG" {
+            return None;
+        }
+        if keep.iter().any(|name| name.as_bytes() == field.tag) {
+            out.extend_from_slice(field.bytes);
+        }
+        data = field.rest;
+    }
+    out.shrink_to_fit();
+    Some(out)
 }
 
 /// Sort one in-memory chunk; equal keys keep input order.
@@ -309,6 +369,7 @@ pub fn sort_bam_by_tag(
         threads,
         tempdir.path(),
         0,
+        None,
         &mut |_| {},
     )
 }
@@ -321,6 +382,7 @@ fn sort_bam_by_tag_with_spill_dir(
     threads: usize,
     spill_dir: &Path,
     input_size_bytes: u64,
+    keep: Option<&[String]>,
     on_progress: &mut dyn FnMut(SortProgress),
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -372,10 +434,13 @@ fn sort_bam_by_tag_with_spill_dir(
                 .saturating_add(record.len() as u64 + 4);
             let key = raw_key(&record, tag)
                 .with_context(|| format!("reading record from {}", input.display()))?;
-            // record, key and their two Vec headers plus allocator slack
-            chunk_bytes = chunk_bytes.saturating_add(record.len() + 128);
+            let kept = keep
+                .and_then(|keep| slim(&record, keep))
+                .unwrap_or_else(|| std::mem::take(&mut record));
+            // record, key, their two Vec headers, sort scratch and allocator slack
+            chunk_bytes = chunk_bytes.saturating_add(kept.len() + 192);
             progress.active_chunk_estimated_bytes = chunk_bytes as u64;
-            chunk.push((key, std::mem::take(&mut record)));
+            chunk.push((key, kept));
             if last_progress.elapsed() >= SORT_PROGRESS_INTERVAL {
                 progress.stage_elapsed_seconds = started.elapsed().as_secs_f64();
                 on_progress(progress.clone());
@@ -597,7 +662,7 @@ fn merge_runs(
     Ok(records_written)
 }
 
-/// Reuse a completed sort or restart safely from the source BAM.
+/// Sort `input` into `output`, replacing a copy an earlier run left there.
 pub fn prepare_sorted_bam(
     input: &Path,
     output: &Path,
@@ -605,156 +670,180 @@ pub fn prepare_sorted_bam(
     memory_mb: usize,
     threads: usize,
 ) -> anyhow::Result<()> {
-    prepare_sorted_bam_with_progress(input, output, tag, memory_mb, threads, |_| {})
+    prepare_sorted_bam_with_progress(input, output, tag, None, false, memory_mb, threads, |_| {})
+        .map(drop)
 }
 
+/// A sorted copy, locked against other runs while this is alive. Dropping it
+/// with `keep` off deletes the copy and its receipt.
+pub(crate) struct SortedCopy {
+    output: PathBuf,
+    _lock: File,
+    pub(crate) keep: bool,
+}
+
+impl SortedCopy {
+    fn lock(output: &Path) -> anyhow::Result<Self> {
+        let path = output.with_extension("bam.sort.lock");
+        loop {
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+            lock.try_lock()
+                .with_context(|| format!("another Scindere run is using {}", output.display()))?;
+            // The holder before us may have deleted the file we just locked.
+            if same_file(&lock, &path)? {
+                return Ok(Self {
+                    output: output.into(),
+                    _lock: lock,
+                    keep: true,
+                });
+            }
+        }
+    }
+
+    /// Removes what Scindere wrote for this copy. A file at `output` that its
+    /// receipt does not describe is someone else's and stays.
+    fn discard(&self) -> anyhow::Result<()> {
+        if wrote(&self.output) {
+            std::fs::remove_file(&self.output)?;
+        }
+        let receipt = self.output.with_extension("bam.sort.json");
+        if receipt.exists() {
+            std::fs::remove_file(receipt)?;
+        }
+        let work_dir = self.output.with_extension("bam.sort-work");
+        if work_dir.join("sort-state.json").exists() {
+            std::fs::remove_dir_all(work_dir)?;
+        }
+        let name = self.output.file_name().unwrap_or_default();
+        remove_partials(
+            parent_of(&self.output),
+            &format!("{}.sort.partial-", name.to_string_lossy()),
+        )?;
+        Ok(())
+    }
+}
+
+impl Drop for SortedCopy {
+    fn drop(&mut self) {
+        if !self.keep {
+            if let Err(error) = self.discard() {
+                log::warn!("Could not remove {}: {error:#}", self.output.display());
+            }
+        }
+        let left = ["bam.sort.json", "bam.sort-work"]
+            .iter()
+            .any(|extension| self.output.with_extension(extension).exists());
+        if !left {
+            let _ = std::fs::remove_file(self.output.with_extension("bam.sort.lock"));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn same_file(file: &File, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(now) => Ok(file.metadata()?.ino() == now.ino()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+// shortcut: no inode check off Unix, so two runs racing a deletion can both lock
+#[cfg(not(unix))]
+fn same_file(_: &File, _: &Path) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+fn parent_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Deletes `<prefix><16 hex digits>` files, the unfinished writes of a killed run.
+pub(crate) fn remove_partials(folder: &Path, prefix: &str) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let suffix = name.to_str().and_then(|name| name.strip_prefix(prefix));
+        if suffix.is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Sorts `input` afresh, or with `resume` checks and returns the copy an
+/// unfinished run left.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_sorted_bam_with_progress(
     input: &Path,
     output: &Path,
     tag: &str,
+    keep: Option<&[String]>,
+    resume: bool,
     memory_mb: usize,
     threads: usize,
     mut on_progress: impl FnMut(SortProgress),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SortedCopy> {
     use crate::count_checkpoint::InputIdentity;
 
-    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-    struct Receipt {
-        version: u32,
-        input: InputIdentity,
-        output: InputIdentity,
-        tag: String,
-    }
-
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct SortState {
-        version: u32,
-        input: InputIdentity,
-        tag: String,
-        output_bytes: Option<u64>,
-        output_modified_ns: Option<u128>,
-    }
-
     let preparation_started = Instant::now();
-    let receipt_path = output.with_extension("bam.sort.json");
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(output.with_extension("bam.sort.lock"))?;
-    lock.try_lock()
-        .context("another process is sorting this BAM")?;
+    let copy = SortedCopy::lock(output)?;
     let input_identity = InputIdentity::read(input)?;
-    let mut progress = SortProgress::new("sort_lock_acquired", input_identity.bytes);
-    progress.stage_elapsed_seconds = preparation_started.elapsed().as_secs_f64();
-    on_progress(progress);
-    let work_dir = output.with_extension("bam.sort-work");
-    let state_path = work_dir.join("sort-state.json");
-    let state_partial = work_dir.join("sort-state.partial");
-    let staged = work_dir.join("sorted.bam");
-    let parent = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let event = |stage, output_bytes| {
+        let mut progress = SortProgress::new(stage, input_identity.bytes);
+        progress.output_bytes = output_bytes;
+        progress.stage_elapsed_seconds = preparation_started.elapsed().as_secs_f64();
+        progress
+    };
+    on_progress(event("sort_lock_acquired", 0));
 
-    if output.exists() {
-        if receipt_path.exists() {
-            let receipt: Receipt = read_json_bounded(&receipt_path)?;
-            anyhow::ensure!(
-                receipt
-                    == Receipt {
-                        version: 1,
-                        input: input_identity.clone(),
-                        output: InputIdentity::read(output)?,
-                        tag: tag.into()
-                    },
-                "sorted BAM provenance differs; retained unchanged"
-            );
-            cleanup_owned_sort_work(&work_dir, &input_identity, tag);
-            let mut progress = SortProgress::new("sort_cache_reused", input_identity.bytes);
-            progress.output_bytes = receipt.output.bytes;
-            progress.stage_elapsed_seconds = preparation_started.elapsed().as_secs_f64();
-            on_progress(progress);
-            return Ok(());
-        }
-
-        let state: SortState = read_json_bounded(&state_path).with_context(|| {
+    if resume {
+        let receipt = read_receipt(output).filter(|receipt| {
+            receipt.input == input_identity
+                && receipt.tag == tag
+                && InputIdentity::read(output).is_ok_and(|now| now == receipt.output)
+        });
+        let receipt = receipt.with_context(|| {
             format!(
-                "Unverified sorted BAM {}; retained unchanged. Move it aside and rerun",
+                "the sorted BAM of this checkpoint, {}, is missing or does not match the input. Start again without --resume-from; export a finished checkpoint with write-output",
                 output.display()
             )
         })?;
-        anyhow::ensure!(
-            state.version == 1
-                && state.input == input_identity
-                && state.tag == tag
-                && state.output_bytes == Some(std::fs::metadata(output)?.len())
-                && state.output_modified_ns == Some(InputIdentity::read(output)?.modified_ns),
-            "sorted BAM provenance differs; retained unchanged"
-        );
-        write_sort_receipt(&receipt_path, &input_identity, output, tag)?;
-        cleanup_owned_sort_work(&work_dir, &input_identity, tag);
-        let mut progress = SortProgress::new("sort_recovered", input_identity.bytes);
-        progress.output_bytes = state.output_bytes.unwrap_or_default();
-        progress.stage_elapsed_seconds = preparation_started.elapsed().as_secs_f64();
-        on_progress(progress);
-        return Ok(());
+        on_progress(event("sort_cache_reused", receipt.output.bytes));
+        return Ok(copy);
     }
 
+    anyhow::ensure!(
+        !output.exists() || wrote(output),
+        "Unverified sorted BAM {}: Scindere did not write it, or it changed since; retained unchanged. Move it aside and rerun",
+        output.display()
+    );
+    let work_dir = output.with_extension("bam.sort-work");
+    let state_path = work_dir.join("sort-state.json");
     if work_dir.exists() {
-        if !std::fs::symlink_metadata(&work_dir)?.file_type().is_dir() {
-            anyhow::bail!(
-                "sort work path exists and is not a directory: {}",
-                work_dir.display()
-            );
-        }
-        if state_path.exists() {
-            let state: SortState = read_json_bounded(&state_path)?;
-            anyhow::ensure!(
-                state.version == 1 && state.input == input_identity && state.tag == tag,
-                "sort work directory belongs to different inputs; retained unchanged"
-            );
-            if let (Some(bytes), Some(modified_ns)) = (state.output_bytes, state.output_modified_ns)
-            {
-                anyhow::ensure!(
-                    matches_file_stamp(&staged, bytes, modified_ns)?,
-                    "completed staged BAM is missing or changed; retained unchanged"
-                );
-                std::fs::rename(&staged, output)?;
-                File::open(parent)?.sync_all()?;
-                write_sort_receipt(&receipt_path, &input_identity, output, tag)?;
-                cleanup_owned_sort_work(&work_dir, &input_identity, tag);
-                let mut progress = SortProgress::new("sort_recovered", input_identity.bytes);
-                progress.output_bytes = bytes;
-                progress.stage_elapsed_seconds = preparation_started.elapsed().as_secs_f64();
-                on_progress(progress);
-                return Ok(());
-            }
-        } else if std::fs::read_dir(&work_dir)?.next().is_some() {
-            anyhow::bail!(
-                "unmarked sort work directory exists; retained unchanged: {}",
-                work_dir.display()
-            );
-        }
+        anyhow::ensure!(
+            std::fs::symlink_metadata(&work_dir)?.file_type().is_dir()
+                && (state_path.exists() || std::fs::read_dir(&work_dir)?.next().is_none()),
+            "{} is not a Scindere sort folder; retained unchanged",
+            work_dir.display()
+        );
         std::fs::remove_dir_all(&work_dir)?;
     }
-    if receipt_path.exists() {
-        std::fs::remove_file(&receipt_path)?;
-    }
+    copy.discard()?;
 
-    let mut progress = SortProgress::new("sort_started", input_identity.bytes);
-    progress.stage_elapsed_seconds = preparation_started.elapsed().as_secs_f64();
-    on_progress(progress);
+    on_progress(event("sort_started", 0));
     std::fs::create_dir(&work_dir)?;
-    let mut state = SortState {
-        version: 1,
-        input: input_identity.clone(),
-        tag: tag.into(),
-        output_bytes: None,
-        output_modified_ns: None,
-    };
-    write_sort_state(&state_path, &state_partial, &state)?;
+    // marks the folder as ours to delete
+    std::fs::write(&state_path, format!("{{\"version\":{SLIM_VERSION}}}"))?;
+    let staged = work_dir.join("sorted.bam");
     if let Err(error) = sort_bam_by_tag_with_spill_dir(
         input,
         &staged,
@@ -763,124 +852,78 @@ pub(crate) fn prepare_sorted_bam_with_progress(
         threads,
         &work_dir.join("spills"),
         input_identity.bytes,
+        keep,
         &mut on_progress,
     ) {
         let _ = std::fs::remove_dir_all(&work_dir);
         return Err(error).context("sorting BAM by barcode");
     }
     File::open(&staged)?.sync_all()?;
-    let staged_identity = InputIdentity::read(&staged)?;
-    state.output_bytes = Some(staged_identity.bytes);
-    state.output_modified_ns = Some(staged_identity.modified_ns);
-    write_sort_state(&state_path, &state_partial, &state)?;
+    // The receipt goes first, so the copy is never there without it.
+    let mut identity = InputIdentity::read(&staged)?;
+    identity.path = std::fs::canonicalize(parent_of(output))?
+        .join(output.file_name().context("sorted BAM needs a file name")?);
+    let bytes = identity.bytes;
+    write_sort_receipt(
+        &Receipt {
+            version: if keep.is_some() { SLIM_VERSION } else { 1 },
+            input: input_identity.clone(),
+            output: identity,
+            tag: tag.into(),
+        },
+        output,
+    )?;
     std::fs::rename(&staged, output)?;
-    File::open(parent)?.sync_all()?;
-    write_sort_receipt(&receipt_path, &input_identity, output, tag)?;
-    cleanup_owned_sort_work(&work_dir, &input_identity, tag);
-    let mut progress = SortProgress::new("sort_published", input_identity.bytes);
-    progress.output_bytes = staged_identity.bytes;
-    progress.stage_elapsed_seconds = preparation_started.elapsed().as_secs_f64();
-    on_progress(progress);
-    Ok(())
+    File::open(parent_of(output))?.sync_all()?;
+    std::fs::remove_dir_all(&work_dir)?;
+    on_progress(event("sort_published", bytes));
+    Ok(copy)
 }
 
-fn read_json_bounded<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
-    let file = File::open(path)?;
-    anyhow::ensure!(file.metadata()?.len() <= 1_048_576, "sort state too large");
-    Ok(serde_json::from_reader(file)?)
+/// A slim copy. 0.4.0 reuses whole ones (version 1) and so refuses these.
+const SLIM_VERSION: u32 = 2;
+
+/// Written beside a sorted copy: the proof that Scindere may delete it, or read
+/// it again on `--resume-from`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Receipt {
+    version: u32,
+    input: crate::count_checkpoint::InputIdentity,
+    output: crate::count_checkpoint::InputIdentity,
+    tag: String,
 }
 
-fn matches_file_stamp(path: &Path, bytes: u64, modified_ns: u128) -> anyhow::Result<bool> {
-    match crate::count_checkpoint::InputIdentity::read(path) {
-        Ok(identity) => Ok(identity.bytes == bytes && identity.modified_ns == modified_ns),
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(false)
+fn read_receipt(output: &Path) -> Option<Receipt> {
+    let file = File::open(output.with_extension("bam.sort.json")).ok()?;
+    let receipt: Receipt = serde_json::from_reader(file.take(1 << 20)).ok()?;
+    matches!(receipt.version, 1 | SLIM_VERSION).then_some(receipt)
+}
+
+/// Whether the file at `output` is the one its receipt describes. The path is
+/// not compared: a moved folder keeps its files.
+fn wrote(output: &Path) -> bool {
+    match (
+        read_receipt(output),
+        crate::count_checkpoint::InputIdentity::read(output),
+    ) {
+        (Some(receipt), Ok(now)) => {
+            receipt.output.bytes == now.bytes && receipt.output.modified_ns == now.modified_ns
         }
-        Err(error) => Err(error),
+        _ => false,
     }
 }
 
-fn write_sort_state(
-    path: &Path,
-    partial: &Path,
-    state: &impl serde::Serialize,
-) -> anyhow::Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(partial)?;
-    serde_json::to_writer(&mut file, state)?;
-    file.sync_all()?;
-    std::fs::rename(partial, path)?;
-    File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
-    Ok(())
-}
-
-fn write_sort_receipt(
-    path: &Path,
-    input: &crate::count_checkpoint::InputIdentity,
-    output: &Path,
-    tag: &str,
-) -> anyhow::Result<()> {
-    #[derive(serde::Serialize)]
-    struct Receipt<'a> {
-        version: u32,
-        input: &'a crate::count_checkpoint::InputIdentity,
-        output: crate::count_checkpoint::InputIdentity,
-        tag: &'a str,
-    }
-
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+fn write_sort_receipt(receipt: &Receipt, output: &Path) -> anyhow::Result<()> {
+    let path = output.with_extension("bam.sort.json");
     let partial = path.with_extension(format!("partial-{:016x}", rand::random::<u64>()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&partial)?;
-    serde_json::to_writer(
-        &mut file,
-        &Receipt {
-            version: 1,
-            input,
-            output: crate::count_checkpoint::InputIdentity::read(output)?,
-            tag,
-        },
-    )?;
+    serde_json::to_writer(&mut file, receipt)?;
     file.sync_all()?;
     std::fs::rename(partial, path)?;
-    File::open(parent)?.sync_all()?;
     Ok(())
-}
-
-fn cleanup_owned_sort_work(
-    work_dir: &Path,
-    input: &crate::count_checkpoint::InputIdentity,
-    tag: &str,
-) {
-    #[derive(serde::Deserialize)]
-    struct SortState {
-        version: u32,
-        input: crate::count_checkpoint::InputIdentity,
-        tag: String,
-    }
-    let state_path = work_dir.join("sort-state.json");
-    if let Ok(state) = read_json_bounded::<SortState>(&state_path) {
-        if state.version == 1 && state.input == *input && state.tag == tag {
-            if let Err(error) = std::fs::remove_dir_all(work_dir) {
-                log::warn!(
-                    "Could not remove completed sort work {}: {error}",
-                    work_dir.display()
-                );
-            }
-        }
-    }
 }
 
 #[cfg(all(test, feature = "bam"))]
@@ -904,40 +947,6 @@ mod tests {
             .unwrap()
             .flatten()
             .all(|e| !e.file_name().to_string_lossy().starts_with("cellsort_tmp_")));
-    }
-
-    #[test]
-    fn publishes_a_completed_staged_sort_after_interruption() {
-        use crate::count_checkpoint::InputIdentity;
-
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.bam");
-        let output = dir.path().join("out.bam");
-        let work = output.with_extension("bam.sort-work");
-        let staged = work.join("sorted.bam");
-        write_bam(&input, &[("r0", Some("b")), ("r1", Some("a"))]);
-        std::fs::create_dir_all(&work).unwrap();
-        sort_bam_by_tag(&input, &staged, "CB", 0, 1).unwrap();
-        let input_id = InputIdentity::read(&input).unwrap();
-        let staged_id = InputIdentity::read(&staged).unwrap();
-        std::fs::write(
-            work.join("sort-state.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "version": 1,
-                "input": input_id,
-                "tag": "CB",
-                "output_bytes": staged_id.bytes,
-                "output_modified_ns": staged_id.modified_ns
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        prepare_sorted_bam(&input, &output, "CB", 1, 1).unwrap();
-
-        assert_eq!(read_keys(&output).len(), 2);
-        assert!(output.with_extension("bam.sort.json").exists());
-        assert!(!work.exists());
     }
 
     #[test]
@@ -987,6 +996,29 @@ mod tests {
     }
 
     #[test]
+    fn slim_keeps_only_what_is_asked_and_cg_records_whole() {
+        let mut record = vec![0u8; 32];
+        record[8] = 2;
+        record[12] = 1; // one CIGAR op
+        record[16] = 3; // three bases
+        record.extend(b"r\0");
+        record.extend([0x30, 0, 0, 0]);
+        record.extend([0x12, 0x40, 30, 30, 30]);
+        record.extend(b"NHC\x01MDZ3\0CBZACGT\0");
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let out = slim(&record, &names(&["CB", "NH"])).unwrap();
+        assert_eq!(out[16], 0);
+        assert_eq!(&out[32..], b"*\0\x30\0\0\0NHC\x01CBZACGT\0");
+        let out = slim(&record, &names(&["CB", "SEQ"])).unwrap();
+        assert_eq!(out[16], 3);
+        assert_eq!(&out[38..], b"\x12\x40\xff\xff\xffCBZACGT\0");
+
+        record.extend(b"CGBI\0\0\0\0");
+        assert!(slim(&record, &names(&["CB"])).is_none());
+    }
+
+    #[test]
     fn many_runs_merge_with_bounded_fan_in() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.bam");
@@ -999,7 +1031,7 @@ mod tests {
             .collect();
         write_bam(&input, &records);
         let spills = dir.path().join("spills");
-        sort_bam_by_tag_with_spill_dir(&input, &output, "CB", 0, 1, &spills, 0, &mut |_| {})
+        sort_bam_by_tag_with_spill_dir(&input, &output, "CB", 0, 1, &spills, 0, None, &mut |_| {})
             .unwrap();
         let keys = read_keys(&output);
         assert_eq!(keys.len(), 70);
@@ -1009,26 +1041,38 @@ mod tests {
     }
 
     #[test]
-    fn sort_receipt_reuses_only_unchanged_complete_outputs() {
+    fn a_copy_is_read_again_only_on_resume_and_others_files_stay() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.bam");
         let output = dir.path().join("out.bam");
         write_bam(&input, &[("r", Some("b"))]);
-        prepare_sorted_bam(&input, &output, "CB", 1, 1).unwrap();
-        let modified = std::fs::metadata(&output).unwrap().modified().unwrap();
-        prepare_sorted_bam(&input, &output, "CB", 1, 1).unwrap();
+        let prepare = |resume| {
+            prepare_sorted_bam_with_progress(&input, &output, "CB", None, resume, 1, 1, |_| {})
+        };
+        let modified = || std::fs::metadata(&output).unwrap().modified().unwrap();
+
+        assert!(prepare(true).is_err(), "nothing to resume from");
+        let first = prepare(false).unwrap();
+        let written = modified();
+        assert!(prepare(false).is_err(), "locked by the first run");
+        drop(first);
+        drop(prepare(true).unwrap());
+        assert_eq!(modified(), written);
+        std::thread::sleep(Duration::from_millis(20));
+        let mut again = prepare(false).unwrap();
+        assert_ne!(modified(), written, "a fresh run sorts again");
+        again.keep = false;
+        drop(again);
         assert_eq!(
-            std::fs::metadata(&output).unwrap().modified().unwrap(),
-            modified
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "input only"
         );
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&output)
-            .unwrap()
-            .set_len(12)
-            .unwrap();
-        assert!(prepare_sorted_bam(&input, &output, "CB", 1, 1).is_err());
-        assert_eq!(std::fs::metadata(&output).unwrap().len(), 12);
+
+        std::fs::write(&output, "mine").unwrap();
+        assert!(prepare(false).is_err() && prepare(true).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"mine");
+        assert!(!output.with_extension("bam.sort.lock").exists());
     }
 
     fn cb_tag() -> Tag {

@@ -23,7 +23,7 @@ This page tracks implemented work, remaining work and the evidence required to c
 
 ## 4. Complete preprocessing and counting recovery — Partial
 
-- **Implemented:** Counting resume, writer locks, shard validation, v1-to-v2 checkpoint migration, and reuse of completed staged sorts.
+- **Implemented:** Counting resume, writer locks, shard validation, v1-to-v2 checkpoint migration, and resume from the sorted copy of an unfinished run.
 - **Remaining:** Resume interrupted spill/merge stages and strengthen input identity beyond path, length and modification time.
 - **Validation:** Interrupt each boundary, corrupt manifests and shards, change inputs, and compare resumed output with an uninterrupted run. Fail closed on stale or corrupt data.
 

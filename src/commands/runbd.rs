@@ -212,6 +212,8 @@ pub fn runbd(args: RunBdArgs) -> anyhow::Result<()> {
         bail!("Output already exists: {}. Aborted!", out.display());
     }
 
+    // Extracted from the MEX archive by this run, so deleted once it succeeds.
+    let extracted = bcfile.clone().filter(|_| args.bcfile.is_none());
     with_telemetry(&counting, |telemetry| {
         run_inner_with_options(
             &bamfile,
@@ -237,7 +239,11 @@ pub fn runbd(args: RunBdArgs) -> anyhow::Result<()> {
             &counting,
             telemetry,
         )
-    })
+    })?;
+    if let Some(path) = extracted {
+        std::fs::remove_file(&path).with_context(|| format!("removing {path}"))?;
+    }
+    Ok(())
 }
 
 /// Resolves the BAM files, sample name and barcode whitelist for one BD input.

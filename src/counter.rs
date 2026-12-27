@@ -2889,6 +2889,25 @@ impl ExInCounter {
         Ok(failures)
     }
 
+    /// What counting reads from the sorted BAM besides position, flags and
+    /// CIGAR: everything else is left out of the copy.
+    #[cfg(feature = "bam")]
+    pub(crate) fn sorted_fields(&self) -> Vec<String> {
+        let mut fields = vec![
+            self.cellbarcode_str.clone(),
+            self.umibarcode_str.clone(),
+            "NH".to_string(),
+        ];
+        fields.extend(self.sample_tag.clone());
+        fields.extend(self.putative_cell_tag.clone());
+        match self.umi_extension {
+            UmiExtension::Gene => fields.push("GX".to_string()),
+            UmiExtension::Nbp(_) => fields.push("SEQ".to_string()),
+            _ => {}
+        }
+        fields
+    }
+
     /// UMI extraction dispatch
     #[cfg(feature = "bam")]
     fn extract_umi(&self, rec: &Record) -> anyhow::Result<String> {

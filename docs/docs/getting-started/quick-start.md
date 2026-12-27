@@ -54,7 +54,7 @@ scindere run sample.bam genes.gtf \
 
 !!! warning "Scindere writes next to your input BAM"
 
-    Before counting, `run` writes a barcode-sorted copy, `cellsorted_sample.bam`, with `cellsorted_sample.bam.sort.json` and `cellsorted_sample.bam.sort.lock`. You need write access to that folder and disk space for the copy and for temporary sort files. Keep them until the run completes. A later run reuses them.
+    Before counting, `run` writes a temporary barcode-sorted copy, `cellsorted_sample.bam`, with `cellsorted_sample.bam.sort.json` and `cellsorted_sample.bam.sort.lock`. You need write access to that folder and disk space for the copy and for temporary sort files. The copy holds only [what counting reads](../user-guide/output.md#the-sorted-copy). A successful run deletes them. After a failed or killed run, keep them for `--resume-from`.
 
 ### Strand: 3' or 5'
 
