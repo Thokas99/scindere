@@ -9,7 +9,7 @@ title: Architecture overview
 2. Load the GTF, then scan the input BAMs for reads that validate introns.
 3. Read the sorted BAM in batches of whole raw barcodes. A batch ends at `--cell-batch-size`, or sooner when memory runs short.
 4. Classify molecules into layers, holding evidence for one barcode at a time. With `--threads` above 1, workers take contiguous barcodes, share the annotation and split the remaining memory estimate.
-5. Commit each batch to a sparse checkpoint shard.
+5. Commit counted batches to sparse checkpoint shards, at most one every 5 seconds unless many counts are waiting.
 6. Stream the shards, one at a time, into H5AD CSR rows.
 
 [Diagnostics](../../user-guide/diagnostics.md) are appended to a ledger in the checkpoint before the manifest records the batch, so reports can be rebuilt without the BAM.

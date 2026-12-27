@@ -275,6 +275,30 @@ pub fn id_generator(size: usize) -> String {
         .collect()
 }
 
+/// Hands one counted batch to the checkpoint; true when it reached the disk.
+#[cfg(feature = "bam")]
+fn commit_batch(
+    checkpoint: &mut crate::count_checkpoint::Checkpoint,
+    source: usize,
+    offset: u64,
+    parts: &[(crate::count_checkpoint::DenseLayers, Vec<String>)],
+    diagnostics: &crate::diagnostics::DiagnosticsDelta,
+) -> anyhow::Result<bool> {
+    let before = checkpoint.manifest.batches.len();
+    checkpoint.commit_batch_parts_with_diagnostics(source, offset, parts, diagnostics)?;
+    Ok(log_commits(checkpoint, before))
+}
+
+/// Logs the shards written since there were `before`; true if there are any.
+#[cfg(feature = "bam")]
+fn log_commits(checkpoint: &crate::count_checkpoint::Checkpoint, before: usize) -> bool {
+    let batches = &checkpoint.manifest.batches;
+    for (index, batch) in batches.iter().enumerate().skip(before) {
+        log::info!("Committed count batch {} ({} cells)", index + 1, batch.rows);
+    }
+    batches.len() > before
+}
+
 /// Core molecule-counting pipeline shared by the run subcommands.
 ///
 /// Translated from `_run._run` in Python. All higher-level entry points
@@ -683,6 +707,9 @@ pub(crate) fn run_inner_with_options(
         Checkpoint::create(&root, metadata)?
     };
     log::info!("Persistent counting checkpoint: {}", root.display());
+    // Each commit is five syncs and a manifest rewrite, so small batches share one.
+    // A kill then recounts at most this much, plus the batch in progress.
+    checkpoint.commit_every = std::time::Duration::from_secs(5);
     // From here a stopped run resumes, and needs the copy to do so.
     sorted_copies.iter_mut().for_each(|copy| copy.keep = true);
     let mut checkpoint_commits = checkpoint.manifest.batches.len() as u64;
@@ -709,10 +736,14 @@ pub(crate) fn run_inner_with_options(
             continue;
         }
         let offset = checkpoint.manifest.sources[source].offset;
+        let committed = std::cell::Cell::new(false);
         if telemetry.is_some() {
             let mut commits = checkpoint_commits;
             {
-                let mut progress = |stats| {
+                let mut last = None;
+                let mut progress = |mut stats: crate::counter::CountProgress| {
+                    stats.batch_committed = committed.take();
+                    last = Some(stats);
                     telemetry_best_effort(telemetry, |telemetry| {
                         telemetry.count_progress(source, commits, stats)
                     });
@@ -732,20 +763,28 @@ pub(crate) fn run_inner_with_options(
                         || resource_budget.current_safe_capacity_bytes(),
                         Some(&mut progress),
                         |parts, next, diagnostics| {
-                            checkpoint.commit_batch_parts_with_diagnostics(
+                            committed.set(commit_batch(
+                                &mut checkpoint,
                                 source,
                                 next,
                                 &parts,
                                 &diagnostics,
-                            )?;
-                            log::info!(
-                                "Committed count batch {} ({} cells)",
-                                checkpoint.manifest.batches.len(),
-                                parts.iter().map(|(_, keys)| keys.len()).sum::<usize>()
-                            );
+                            )?);
                             Ok(())
                         },
                     )?;
+                // The held-back batches get their log line and commit event too.
+                let before = checkpoint.manifest.batches.len();
+                checkpoint.flush()?;
+                if log_commits(&checkpoint, before) {
+                    if let Some(mut stats) = last {
+                        stats.batch_committed = true;
+                        telemetry_best_effort(telemetry, |telemetry| {
+                            telemetry.count_progress(source, commits, stats)
+                        });
+                        commits += 1;
+                    }
+                }
                 checkpoint.finish_source_with_diagnostics(source, &tail_diagnostics)?;
             }
             checkpoint_commits = commits;
@@ -761,20 +800,19 @@ pub(crate) fn run_inner_with_options(
                     || resource_budget.current_safe_capacity_bytes(),
                     None,
                     |parts, next, diagnostics| {
-                        checkpoint.commit_batch_parts_with_diagnostics(
+                        committed.set(commit_batch(
+                            &mut checkpoint,
                             source,
                             next,
                             &parts,
                             &diagnostics,
-                        )?;
-                        log::info!(
-                            "Committed count batch {} ({} cells)",
-                            checkpoint.manifest.batches.len(),
-                            parts.iter().map(|(_, keys)| keys.len()).sum::<usize>()
-                        );
+                        )?);
                         Ok(())
                     },
                 )?;
+            let before = checkpoint.manifest.batches.len();
+            checkpoint.flush()?;
+            log_commits(&checkpoint, before);
             checkpoint.finish_source_with_diagnostics(source, &tail_diagnostics)?;
         }
         telemetry_best_effort(telemetry, |telemetry| {

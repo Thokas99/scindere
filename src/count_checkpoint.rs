@@ -12,6 +12,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 pub type DenseLayers = HashMap<String, Array2<u32>>;
@@ -247,11 +248,47 @@ fn charge_sparse_decode(used: &mut usize, bytes: usize, max_bytes: usize) -> Res
     check_sparse_decode_limit(*used, max_bytes)
 }
 
+/// Counted batches not yet on disk: the next shard, encoded but not compressed.
+/// A kill loses them and a resume counts them again.
+struct Pending {
+    source: usize,
+    offset: u64,
+    rows: usize,
+    keys: Vec<u8>,
+    layers: Vec<Vec<u8>>,
+    nnz: Vec<u64>,
+    totals: Vec<u64>,
+    diagnostics: Option<DiagnosticsDelta>,
+}
+impl Pending {
+    /// What reading and exporting the shard takes beyond the fixed overhead,
+    /// cell identifiers included, rounded up.
+    fn read_bytes(&self, meta: &Metadata) -> usize {
+        let per_row = 3 * std::mem::size_of::<String>()
+            + std::mem::size_of::<&str>()
+            + self.layers.len() * std::mem::size_of::<SparseRow>()
+            + 6 * (meta.sample.len() + meta.gem.len() + 1);
+        self.rows * per_row + 7 * self.keys.len() + self.layers.iter().map(Vec::len).sum::<usize>()
+    }
+}
+
 pub struct Checkpoint {
     pub root: PathBuf,
     pub manifest: Manifest,
     _lock: Option<File>,
     diagnostics_writer: Option<File>,
+    /// Zero writes every batch at once.
+    pub(crate) commit_every: Duration,
+    committed_at: Option<Instant>,
+    pending: Option<Pending>,
+}
+/// A run that stops with an error keeps what it had counted.
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        if let Err(error) = self.flush() {
+            log::warn!("Could not save the last counted batches: {error:#}");
+        }
+    }
 }
 impl Checkpoint {
     pub fn create(root: &Path, metadata: Metadata) -> Result<Self> {
@@ -290,6 +327,9 @@ impl Checkpoint {
             },
             _lock: Some(lock),
             diagnostics_writer: Some(diagnostics_writer),
+            commit_every: Duration::ZERO,
+            committed_at: None,
+            pending: None,
         };
         out.save_metadata()?;
         out.save()?;
@@ -375,6 +415,9 @@ impl Checkpoint {
             manifest,
             _lock: None,
             diagnostics_writer: None,
+            commit_every: Duration::ZERO,
+            committed_at: None,
+            pending: None,
         })
     }
     pub fn resume(root: &Path, metadata: &Metadata) -> Result<Self> {
@@ -532,35 +575,110 @@ impl Checkpoint {
                     .context("shard size overflow")?;
             }
         }
-        let mut nnz = vec![];
-        let mut totals = vec![];
-        for name in &meta.layers {
-            let mut layer_nnz = 0u64;
-            let mut layer_total = 0u64;
+        ensure!(
+            size <= MAX_SHARD_BYTES,
+            "count batch exceeds 512 MiB checkpoint limit; reduce --cell-batch-size"
+        );
+        // `size` above still lacks the entries themselves.
+        let layer_count = meta.layers.len();
+        let mut batch = Pending {
+            source,
+            offset,
+            rows,
+            keys: vec![],
+            layers: vec![vec![]; layer_count],
+            nnz: vec![0; layer_count],
+            totals: vec![0; layer_count],
+            diagnostics: diagnostics.cloned(),
+        };
+        for (_, keys) in parts {
+            for key in *keys {
+                put_u64(&mut batch.keys, key.len() as u64)?;
+                batch.keys.extend_from_slice(key.as_bytes());
+            }
+        }
+        for (l, name) in meta.layers.iter().enumerate() {
             for (layers, keys) in parts {
                 let arr = layers.get(name).context("missing counting layer")?;
                 ensure!(
                     arr.dim() == (meta.genes.len(), keys.len()),
                     "count dimensions differ from metadata"
                 );
-                let n = arr.iter().filter(|&&v| v != 0).count() as u64;
-                layer_nnz = layer_nnz.checked_add(n).context("layer nnz overflow")?;
-                layer_total = arr.iter().try_fold(layer_total, |sum, &value| {
-                    sum.checked_add(value as u64)
-                        .context("layer total overflow")
-                })?;
-                size = size
-                    .checked_add((keys.len() as u64) * 8)
-                    .and_then(|size| size.checked_add(n.checked_mul(8)?))
-                    .context("shard size overflow")?;
+                for column in arr.columns() {
+                    let n = column.iter().filter(|&&v| v != 0).count() as u64;
+                    size = n
+                        .checked_mul(8)
+                        .and_then(|bytes| size.checked_add(bytes + 8))
+                        .context("shard size overflow")?;
+                    ensure!(
+                        size <= MAX_SHARD_BYTES,
+                        "count batch exceeds 512 MiB checkpoint limit; reduce --cell-batch-size"
+                    );
+                    put_u64(&mut batch.layers[l], n)?;
+                    batch.nnz[l] = batch.nnz[l].checked_add(n).context("layer nnz overflow")?;
+                    for (g, &v) in column.iter().enumerate() {
+                        if v != 0 {
+                            batch.totals[l] = batch.totals[l]
+                                .checked_add(v as u64)
+                                .context("layer total overflow")?;
+                            batch.layers[l].extend_from_slice(&(g as u32).to_le_bytes());
+                            batch.layers[l].extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
             }
-            nnz.push(layer_nnz);
-            totals.push(layer_total);
         }
-        ensure!(
-            size <= MAX_SHARD_BYTES,
-            "count batch exceeds 512 MiB checkpoint limit; reduce --cell-batch-size"
-        );
+        // Merging must not raise the memory a resume or export needs: a merged shard
+        // stays within half the dense scratch that counting one cell already takes.
+        // A batch above that keeps a shard to itself.
+        let cap = meta.genes.len() * layer_count * 4;
+        if self.pending.as_ref().is_some_and(|p| {
+            p.source != source
+                || p.rows + rows > 100_000
+                || p.read_bytes(meta) + batch.read_bytes(meta) > cap
+        }) {
+            self.flush()?;
+        }
+        match &mut self.pending {
+            None => self.pending = Some(batch),
+            Some(p) => {
+                p.offset = batch.offset;
+                p.rows += batch.rows;
+                p.keys.append(&mut batch.keys);
+                for l in 0..layer_count {
+                    p.layers[l].append(&mut batch.layers[l]);
+                    p.nnz[l] = p.nnz[l]
+                        .checked_add(batch.nnz[l])
+                        .context("layer nnz overflow")?;
+                    p.totals[l] = p.totals[l]
+                        .checked_add(batch.totals[l])
+                        .context("layer total overflow")?;
+                }
+                match (&mut p.diagnostics, &batch.diagnostics) {
+                    (Some(sum), Some(more)) => sum.merge(more)?,
+                    _ => p.diagnostics = None,
+                }
+            }
+        }
+        let due = self
+            .committed_at
+            .is_none_or(|at| at.elapsed() >= self.commit_every);
+        let meta = &self.manifest.metadata;
+        if due
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.read_bytes(meta) >= cap)
+        {
+            self.flush()?;
+        }
+        Ok(())
+    }
+    /// Writes the held-back batches as one shard. They are dropped if that fails.
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        let Some(pending) = self.pending.take() else {
+            return Ok(());
+        };
         let file = format!(
             "batch-{:08}-{:016x}.gz",
             self.manifest.batches.len(),
@@ -577,46 +695,26 @@ impl Checkpoint {
             Compression::new(2),
         );
         w.write_all(b"VRSCOUNT")?;
-        put_u64(&mut w, rows as u64)?;
-        for (_, keys) in parts {
-            for key in *keys {
-                put_u64(&mut w, key.len() as u64)?;
-                w.write_all(key.as_bytes())?;
-            }
-        }
-        for name in &meta.layers {
-            for (layers, keys) in parts {
-                let arr = &layers[name];
-                for c in 0..keys.len() {
-                    put_u64(
-                        &mut w,
-                        arr.column(c).iter().filter(|&&v| v != 0).count() as u64,
-                    )?;
-                    for g in 0..arr.nrows() {
-                        let v = arr[(g, c)];
-                        if v != 0 {
-                            w.write_all(&(g as u32).to_le_bytes())?;
-                            w.write_all(&v.to_le_bytes())?;
-                        }
-                    }
-                }
-            }
+        put_u64(&mut w, pending.rows as u64)?;
+        w.write_all(&pending.keys)?;
+        for layer in &pending.layers {
+            w.write_all(layer)?;
         }
         let mut w = w.finish()?;
         w.flush()?;
         w.get_ref().sync_all()?;
         fs::rename(&partial, self.root.join(&file))?;
         File::open(&self.root)?.sync_all()?;
-        if let Some(diagnostics) = diagnostics {
+        if let Some(diagnostics) = pending.diagnostics {
             let record = LedgerRecord::Batch {
                 schema_version: CHECKPOINT_DIAGNOSTICS_SCHEMA_VERSION,
                 checkpoint_id: self.manifest.diagnostics_id.clone().context(
                     "checkpoint diagnostics ledger is unavailable; resume the checkpoint first",
                 )?,
                 batch_index: self.manifest.batches.len(),
-                source_index: source,
-                offset,
-                diagnostics: diagnostics.clone(),
+                source_index: pending.source,
+                offset: pending.offset,
+                diagnostics,
             };
             self.manifest.diagnostics_offset = Some(self.append_diagnostics_record(&record)?);
         } else {
@@ -624,12 +722,14 @@ impl Checkpoint {
         }
         self.manifest.batches.push(BatchInfo {
             file,
-            rows,
-            nnz,
-            totals,
+            rows: pending.rows,
+            nnz: pending.nnz,
+            totals: pending.totals,
         });
-        self.manifest.sources[source].offset = offset;
-        self.save()
+        self.manifest.sources[pending.source].offset = pending.offset;
+        self.save()?;
+        self.committed_at = Some(Instant::now());
+        Ok(())
     }
     pub fn finish_source(&mut self, source: usize) -> Result<()> {
         self.finish_source_inner(source, None)
@@ -651,6 +751,7 @@ impl Checkpoint {
             self._lock.is_some() && source < self.manifest.sources.len(),
             "invalid counting source"
         );
+        self.flush()?;
         if let Some(diagnostics) = diagnostics {
             let record = LedgerRecord::SourceFinished {
                 schema_version: CHECKPOINT_DIAGNOSTICS_SCHEMA_VERSION,
@@ -860,6 +961,77 @@ mod tests {
             serde_json::from_reader(std::fs::File::open(c.root.join("manifest.json")).unwrap())
                 .unwrap();
         assert!(manifest.get("metadata").is_none());
+    }
+
+    fn many_genes() -> Metadata {
+        let mut metadata = Metadata::test_metadata();
+        metadata.genes = vec![metadata.genes[0].clone(); 100];
+        metadata
+    }
+
+    fn one_cell() -> DenseLayers {
+        let mut counts = ndarray::Array2::zeros((100, 1));
+        counts[(0, 0)] = 1;
+        ["ambiguous", "spliced", "unspliced"]
+            .into_iter()
+            .map(|name| (name.to_string(), counts.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn an_error_exit_keeps_the_held_back_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("counts");
+        let mut c = Checkpoint::create(&root, many_genes()).unwrap();
+        c.commit_every = Duration::from_secs(3600);
+        for (offset, key) in [(1, "|a"), (2, "|b")] {
+            c.commit_batch(0, offset, &one_cell(), &[key.into()])
+                .unwrap();
+        }
+        assert_eq!(c.manifest.sources[0].offset, 1);
+        drop(c);
+        let disk = Checkpoint::open(&root).unwrap();
+        assert_eq!(disk.manifest.sources[0].offset, 2);
+        assert_eq!(disk.manifest.rows().unwrap(), 2);
+    }
+
+    #[test]
+    fn merged_shards_read_back_within_the_memory_one_cell_takes_to_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("counts");
+        let mut c = Checkpoint::create(&root, many_genes()).unwrap();
+        c.commit_every = Duration::from_secs(3600);
+        for i in 0..100 {
+            c.commit_batch(0, i, &one_cell(), &[format!("|{i}")])
+                .unwrap();
+        }
+        c.finish_source(0).unwrap();
+        assert!((2..50).contains(&c.manifest.batches.len()));
+        // 100 genes x 3 layers x 8 bytes of dense scratch, plus the fixed overhead.
+        for i in 0..c.manifest.batches.len() {
+            c.read_batch_with_limit(i, 64 * 1024 + 2400).unwrap();
+        }
+    }
+
+    #[test]
+    fn held_back_batches_are_written_as_one_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("counts");
+        let mut c = Checkpoint::create(&root, many_genes()).unwrap();
+        c.commit_every = Duration::from_secs(3600);
+        let layers = one_cell();
+        for (offset, key) in [(1, "|a"), (2, "|b"), (3, "|c")] {
+            c.commit_batch(0, offset, &layers, &[key.into()]).unwrap();
+        }
+        // The first batch is written at once, the other two wait.
+        let disk = &Checkpoint::open(&root).unwrap().manifest;
+        assert_eq!((disk.batches.len(), disk.sources[0].offset), (1, 1));
+        c.finish_source(0).unwrap();
+        let disk = Checkpoint::open(&root).unwrap();
+        assert_eq!(disk.manifest.sources[0].offset, 3);
+        assert_eq!(disk.manifest.batches[1].totals, [2, 2, 2]);
+        assert_eq!(disk.read_batch(1).unwrap().keys, ["|b", "|c"]);
+        assert_eq!(disk.read_batch(1).unwrap().layers[2][1], [(0, 1)]);
     }
 
     #[test]

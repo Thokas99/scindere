@@ -20,7 +20,7 @@ does not infer velocity.
   per cell) and other BAMs with cell and UMI tags.
 - Detects the read strand (10x 3' or 5') from the BAM and GTF in `run` and
   `run10x`.
-- Saves each counted batch to a checkpoint, so an interrupted run can resume.
+- Saves counts to a checkpoint every few seconds, so an interrupted run can resume.
 - Needs no system HDF5, HTSlib or samtools.
 
 ## Install
